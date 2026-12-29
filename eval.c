@@ -864,41 +864,27 @@ HighestBit(const unsigned int m)
     return msb32((int) (m << 1 | 1)) - 1;
 }
 
-/* What a roll hits */
+/* The rolls that are not doubles, followed by the doubles */
 
-typedef struct {
-    int nChequers;              /* number of chequers */
-    int nPips;                  /* most pips the opponent loses */
-} rollhits;
+static const int aanDice[21][2] = {
+    {1, 2}, {1, 3}, {2, 3}, {1, 4}, {2, 4}, {3, 4}, {1, 5}, {2, 5},
+    {3, 5}, {4, 5}, {1, 6}, {2, 6}, {3, 6}, {4, 6}, {5, 6},
+    {1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}, {6, 6}
+};
 
-/* Add an indirect shot, from the most advanced of the points of mHit, if any.
- * mBlots are the points between it and the blot where there may be another
- * one that is hit on the way. */
+/* The rolls with a combination shot from n pips away: 2 dice that are not a
+ * double, or 2, 3 or 4 times the same number */
 
-static inline void
-AddIndirectShot(rollhits * prh, const unsigned int mHit, const int nPips, const unsigned int mWay,
-                const unsigned int blotsOpp)
-{
-    const int f = mHit != 0;
-    const int k = HighestBit(mHit);
-
-    prh->nChequers += f & (prh->nChequers == 0);
-    prh->nPips = MAX(prh->nPips, k - nPips + 1);
-    prh->nChequers += f & (((blotsOpp >> (23 - k)) & mWay) != 0);
-}
-
-/* The same, but only from the bar */
-
-static inline void
-AddIndirectShotFromBar(rollhits * prh, const unsigned int mHit, const int nPips, const unsigned int mWay,
-                       const unsigned int blotsOpp)
-{
-    const int f = (mHit >> 24) & 1;
-
-    prh->nChequers += f & (prh->nChequers == 0);
-    prh->nPips = MAX(prh->nPips, f * (25 - nPips));
-    prh->nChequers += f & (((blotsOpp >> 1) & mWay) != 0);
-}
+static const unsigned int amCombinations[25] = {
+#define ROLL(i) (1u << (i))
+#define DOUBLE(n) (1u << (14 + (n)))
+    0, 0, DOUBLE(1), ROLL(0) | DOUBLE(1), ROLL(1) | DOUBLE(1) | DOUBLE(2), ROLL(2) | ROLL(3),
+    ROLL(4) | ROLL(6) | DOUBLE(2) | DOUBLE(3), ROLL(5) | ROLL(7) | ROLL(10), ROLL(8) | ROLL(11) | DOUBLE(2) | DOUBLE(4),
+    ROLL(9) | ROLL(12) | DOUBLE(3), ROLL(13) | DOUBLE(5), ROLL(14), DOUBLE(3) | DOUBLE(4) | DOUBLE(6), 0, 0,
+    DOUBLE(5), DOUBLE(4), 0, DOUBLE(6), 0, DOUBLE(5), 0, 0, 0, DOUBLE(6)
+#undef ROLL
+#undef DOUBLE
+};
 
 /* The inputs about the opponent's blots that we can hit. For each number of
  * pips n, "hitters & (blots << n)" is all the points that hit something from
@@ -907,20 +893,17 @@ AddIndirectShotFromBar(rollhits * prh, const unsigned int mHit, const int nPips,
 static void
 HittingShots(const unsigned int anBoard[25], const pointmasks * ppm, const pointmasks * ppmOpp, float afInput[])
 {
-    /* the 15 rolls that are not doubles */
-    static const int aanDice[15][2] = {
-        {1, 2}, {1, 3}, {2, 3}, {1, 4}, {2, 4}, {3, 4}, {1, 5}, {2, 5},
-        {3, 5}, {4, 5}, {1, 6}, {2, 6}, {3, 6}, {4, 6}, {5, 6}
-    };
-
     const unsigned int blotsOpp = ppmOpp->occupied & ~ppmOpp->made;
     unsigned int hitters = ppm->occupied;
     unsigned int blots = 0;     /* the ones to hit, seen from our side */
     unsigned int blocked = 0;   /* the points where we can't go */
+    unsigned int pips = 0;      /* bit n is whether there are shots from n pips away */
     unsigned int m;
     unsigned int amHit[7];
     int ak[7];
     int anDirectPips[7];
+    int anChequers[21];         /* for each roll, the number of chequers that are hit */
+    int anPips[21];             /* and the most pips that the opponent loses */
     int i, d;
     int np = 0, n1 = 0, n2 = 0;
 
@@ -939,9 +922,6 @@ HittingShots(const unsigned int anBoard[25], const pointmasks * ppm, const point
         return;
     }
 
-    for (m = ppmOpp->made & 0xffffff; m; m &= m - 1)
-        blocked |= 1u << (23 - lsb32(m));
-
     for (d = 1; d <= 6; d++)
         amHit[d] = hitters & (blots << d);
 
@@ -953,40 +933,19 @@ HittingShots(const unsigned int anBoard[25], const pointmasks * ppm, const point
             anDirectPips[d] = MAX(ak[d] - d + 1, 0);
         }
 
-        for (d = 1; d <= 6; d++) {
-            unsigned int mBlocked = 0, mWay = 0;
-            rollhits rh;
-
-            /* two of them if there are several direct shots */
-            rh.nChequers = (amHit[d] != 0) + ((amHit[d] & (amHit[d] - 1)) != 0);
-            rh.nPips = anDirectPips[d];
-
-            for (i = d; i <= 3 * d; i += d) {
-                mBlocked |= blocked >> i;
-                mWay |= 1u << i;
-                AddIndirectShot(&rh, hitters & ((blots & ~mBlocked) << (i + d)), i + d, mWay, blotsOpp);
-            }
-
-            np += rh.nPips;
-            n1 += rh.nChequers > 0;
-            n2 += rh.nChequers > 1;
-        }
-
         for (i = 0; i < 15; i++) {
             const int d0 = aanDice[i][0], d1 = aanDice[i][1];
             const int k0 = ak[d0], k1 = ak[d1];
-            rollhits rh;
 
             /* the same chequer can't hit two blots with direct shots */
-            rh.nChequers = (k0 >= 0) + ((k1 >= 0) & ((k0 != k1) | (int) ((ppm->made << 1 >> (k1 + 1)) & 1)));
-            rh.nPips = MAX(anDirectPips[d0], anDirectPips[d1]);
+            anChequers[i] = (k0 >= 0) + ((k1 >= 0) & ((k0 != k1) | (int) ((ppm->made << 1 >> (k1 + 1)) & 1)));
+            anPips[i] = MAX(anDirectPips[d0], anDirectPips[d1]);
+        }
 
-            AddIndirectShot(&rh, hitters & ((blots & ~((blocked >> d0) & (blocked >> d1))) << (d0 + d1)), d0 + d1,
-                            1u << d0 | 1u << d1, blotsOpp);
-
-            np += 2 * rh.nPips;
-            n1 += 2 * (rh.nChequers > 0);
-            n2 += 2 * (rh.nChequers > 1);
+        for (d = 1; d <= 6; d++) {
+            /* two of them if there are several direct shots */
+            anChequers[14 + d] = (amHit[d] != 0) + ((amHit[d] & (amHit[d] - 1)) != 0);
+            anPips[14 + d] = anDirectPips[d];
         }
     } else if (anBoard[24] == 1) {
         /* we have one on the bar. Another chequer can hit with one die if the
@@ -995,44 +954,27 @@ HittingShots(const unsigned int anBoard[25], const pointmasks * ppm, const point
         for (d = 1; d <= 6; d++)
             ak[d] = HighestBit(amHit[d] & 0xfffffe);
 
-        for (d = 1; d <= 6; d++) {
-            const int fBar = (amHit[d] >> 24) & 1;
-            const int fOther = (ak[d] >= 0) & !((ppmOpp->made >> (2 * d - 1)) & 1);
-            unsigned int mBlocked = 0, mWay = 0;
-            rollhits rh;
-
-            rh.nChequers = fBar + fOther;
-            rh.nPips = MAX(fBar * (25 - d), fOther * (ak[d] - d + 1));
-
-            for (i = d; i <= 3 * d; i += d) {
-                mBlocked |= blocked >> i;
-                mWay |= 1u << i;
-                AddIndirectShotFromBar(&rh, hitters & ((blots & ~mBlocked) << (i + d)), i + d, mWay, blotsOpp);
-            }
-
-            np += rh.nPips;
-            n1 += rh.nChequers > 0;
-            n2 += rh.nChequers > 1;
-        }
-
         for (i = 0; i < 15; i++) {
             const int d0 = aanDice[i][0], d1 = aanDice[i][1];
             const int fBar0 = (amHit[d0] >> 24) & 1, fBar1 = (amHit[d1] >> 24) & 1;
             const int fOther0 = (ak[d0] >= 0) & !((ppmOpp->made >> (d1 - 1)) & 1);
             const int fOther1 = (ak[d1] >= 0) & !fOther0 & !((ppmOpp->made >> (d0 - 1)) & 1);
-            rollhits rh;
 
-            rh.nChequers = fBar0 + fBar1 + fOther0 + fOther1;
-            rh.nPips = MAX(MAX(fBar0 * (25 - d0), fBar1 * (25 - d1)),
-                           MAX(fOther0 * (ak[d0] - d0 + 1), fOther1 * (ak[d1] - d1 + 1)));
-
-            AddIndirectShotFromBar(&rh, hitters & ((blots & ~((blocked >> d0) & (blocked >> d1))) << (d0 + d1)),
-                                   d0 + d1, 1u << d0 | 1u << d1, blotsOpp);
-
-            np += 2 * rh.nPips;
-            n1 += 2 * (rh.nChequers > 0);
-            n2 += 2 * (rh.nChequers > 1);
+            anChequers[i] = fBar0 + fBar1 + fOther0 + fOther1;
+            anPips[i] = MAX(MAX(fBar0 * (25 - d0), fBar1 * (25 - d1)),
+                            MAX(fOther0 * (ak[d0] - d0 + 1), fOther1 * (ak[d1] - d1 + 1)));
         }
+
+        for (d = 1; d <= 6; d++) {
+            const int fBar = (amHit[d] >> 24) & 1;
+            const int fOther = (ak[d] >= 0) & !((ppmOpp->made >> (2 * d - 1)) & 1);
+
+            anChequers[14 + d] = fBar + fOther;
+            anPips[14 + d] = MAX(fBar * (25 - d), fOther * (ak[d] - d + 1));
+        }
+
+        /* the only one that can hit with a combination */
+        hitters &= 1u << 24;
     } else {
         /* we have more than one on the bar --
          * count only direct shots from point 24 */
@@ -1051,6 +993,56 @@ HittingShots(const unsigned int anBoard[25], const pointmasks * ppm, const point
             np += 2 * MAX(fBar0 * (25 - d0), fBar1 * (25 - d1));
             n1 += 2 * (fBar0 | fBar1);
             n2 += 2 * (fBar0 & fBar1);
+        }
+    }
+
+    if (anBoard[24] < 2) {
+        /* Add the combination shots, from the most advanced of the chequers
+         * that have them, unless they are blocked. Most pairs of rolls and
+         * distances have none: only look at the others. */
+
+        for (m = blots; m; m &= m - 1)
+            pips |= hitters >> lsb32(m);
+
+        for (m = ppmOpp->made & 0xffffff; m; m &= m - 1)
+            blocked |= 1u << (23 - lsb32(m));
+
+        for (pips &= 0x1159ffc; pips; pips &= pips - 1) {
+            const int n = lsb32(pips);
+            const unsigned int mFrom = hitters & (blots << n);
+
+            for (m = amCombinations[n]; m; m &= m - 1) {
+                const int iRoll = lsb32(m);
+                const int d0 = aanDice[iRoll][0], d1 = aanDice[iRoll][1];
+                unsigned int mBlocked = blocked >> d0, mWay = 1u << d0 | 1u << d1;
+                unsigned int mHit;
+                int f, k;
+
+                if (iRoll < 15)
+                    mBlocked &= blocked >> d1;
+                else
+                    for (i = 2 * d0; i < n; i += d0) {
+                        mBlocked |= blocked >> i;
+                        mWay |= 1u << i;
+                    }
+
+                mHit = mFrom & ~(mBlocked << n);
+                f = mHit != 0;
+                k = HighestBit(mHit);
+
+                /* another blot that is hit on the way counts too */
+                anChequers[iRoll] += f & (anChequers[iRoll] == 0);
+                anPips[iRoll] = MAX(anPips[iRoll], k - n + 1);
+                anChequers[iRoll] += f & (((blotsOpp >> (k == 24 ? 1 : 23 - k)) & mWay) != 0);
+            }
+        }
+
+        for (i = 0; i < 21; i++) {
+            const int w = (i < 15) ? 2 : 1;
+
+            np += w * anPips[i];
+            n1 += w * (anChequers[i] > 0);
+            n2 += w * (anChequers[i] > 1);
         }
     }
 
