@@ -135,17 +135,6 @@ static const union {
 #endif
 
 static const union {
-    float f[VEC_SIZE];
-    float_vector ps;
-#if defined(USE_AVX)
-} tens = { {
-10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f, 10.0f}};
-#else
-} tens = { {
-10.0f, 10.0f, 10.0f, 10.0f}};
-#endif
-
-static const union {
     int32_t i32[VEC_SIZE];
     float_vector ps;
 #if defined(USE_AVX)
@@ -156,84 +145,112 @@ static const union {
 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF, 0x7FFFFFFF}};
 #endif
 
+/* Short names for the few vector operations used below */
+
+#if defined(USE_AVX)
+#define VEC_SET1(x) _mm256_set1_ps(x)
+#define VEC_LOAD(p) _mm256_load_ps(p)
+#define VEC_STORE(p, v) _mm256_store_ps(p, v)
+#define VEC_LOADU(p) _mm256_loadu_ps(p)
+#define VEC_STOREU(p, v) _mm256_storeu_ps(p, v)
+#define VEC_ADD(a, b) _mm256_add_ps(a, b)
+#define VEC_SUB(a, b) _mm256_sub_ps(a, b)
+#define VEC_MIN(a, b) _mm256_min_ps(a, b)
+#define VEC_IF_GE(a, b, c) _mm256_and_ps(_mm256_cmp_ps(a, b, _CMP_GE_OQ), c)
+#define VEC_TRUNC(a) _mm256_cvtepi32_ps(_mm256_cvttps_epi32(a))
+#define VEC_FROM_BITS(a) _mm256_castsi256_ps(_mm256_cvtps_epi32(a))
+#define VEC_MUL(a, b) _mm256_mul_ps(a, b)
+#if defined(USE_FMA3)
+#define VEC_MULTADD(a, b, c) _mm256_fmadd_ps(a, b, c)
+#else
+#define VEC_MULTADD(a, b, c) _mm256_add_ps(c, _mm256_mul_ps(a, b))
+#endif
+#elif defined(HAVE_SSE)
+#define VEC_SET1(x) _mm_set1_ps(x)
+#define VEC_LOAD(p) _mm_load_ps(p)
+#define VEC_STORE(p, v) _mm_store_ps(p, v)
+#define VEC_LOADU(p) _mm_loadu_ps(p)
+#define VEC_STOREU(p, v) _mm_storeu_ps(p, v)
+#define VEC_ADD(a, b) _mm_add_ps(a, b)
+#define VEC_SUB(a, b) _mm_sub_ps(a, b)
+#define VEC_MIN(a, b) _mm_min_ps(a, b)
+#define VEC_IF_GE(a, b, c) _mm_and_ps(_mm_cmpge_ps(a, b), c)
+#define VEC_TRUNC(a) _mm_cvtepi32_ps(_mm_cvttps_epi32(a))
+#define VEC_FROM_BITS(a) _mm_castsi128_ps(_mm_cvtps_epi32(a))
+#define VEC_MUL(a, b) _mm_mul_ps(a, b)
+#define VEC_MULTADD(a, b, c) _mm_add_ps(c, _mm_mul_ps(a, b))
+#else
+#define VEC_SET1(x) vdupq_n_f32(x)
+#define VEC_LOAD(p) vld1q_f32(p)
+#define VEC_STORE(p, v) vst1q_f32(p, v)
+#define VEC_LOADU(p) vld1q_f32(p)
+#define VEC_STOREU(p, v) vst1q_f32(p, v)
+#define VEC_ADD(a, b) vaddq_f32(a, b)
+#define VEC_SUB(a, b) vsubq_f32(a, b)
+#define VEC_MIN(a, b) vminq_f32(a, b)
+#define VEC_IF_GE(a, b, c) vreinterpretq_f32_u32(vandq_u32(vcgeq_f32(a, b), vreinterpretq_u32_f32(c)))
+#define VEC_TRUNC(a) vcvtq_f32_s32(vcvtq_s32_f32(a))
+#define VEC_FROM_BITS(a) vreinterpretq_f32_s32(vcvtq_s32_f32(a))
+#define VEC_MUL(a, b) vmulq_f32(a, b)
+#define VEC_MULTADD(a, b, c) vaddq_f32(c, vmulq_f32(a, b))
+#endif
+
+/* The same function as sigmoid(), with all the elements calculated at once
+ * instead of looking for each of them in the table e[].
+ *
+ * That function is 1 / (1 + exp(k/10) * (1 + x - k/10)), where k is the
+ * integer part of 10*x. Write exp(k/10) as 2^n * 2^f, with n an integer and f
+ * between 0 and 1. The first factor is made from its binary representation,
+ * the second one is a polynomial (relative error below 4e-6).
+ *
+ * When x is 10 or more (this is common), sigmoid() has 19930.37 there instead
+ * of exp(10). The nets have been trained with it, and it does matter. */
+
+static inline float_vector
+sigmoid_denominator_ps(float_vector xin)
+{
+    const float_vector x = VEC_MUL(VEC_MIN(xin, VEC_SET1(10.0f)), VEC_SET1(10.0f));
+    const float_vector k = VEC_TRUNC(x);
+    const float_vector z = VEC_MUL(k, VEC_SET1(0.144269504f));  /* log2(e) / 10 */
+    const float_vector n = VEC_TRUNC(z);
+    const float_vector f = VEC_SUB(z, n);
+    const float_vector pow2n = VEC_FROM_BITS(VEC_MUL(VEC_ADD(n, VEC_SET1(127.0f)), VEC_SET1(8388608.0f)));
+    float_vector p = VEC_MULTADD(VEC_SET1(0.013555744f), f, VEC_SET1(0.052032366f));
+
+    p = VEC_MULTADD(p, f, VEC_SET1(0.241379772f));
+    p = VEC_MULTADD(p, f, VEC_SET1(0.693032117f));
+    p = VEC_MULTADD(p, f, ones.ps);
+
+    p = VEC_MULTADD(VEC_MUL(p, pow2n), VEC_MULTADD(VEC_SUB(x, k), VEC_SET1(0.1f), ones.ps), ones.ps);
+
+    return VEC_SUB(p, VEC_IF_GE(x, VEC_SET1(100.0f), VEC_SET1(22026.4658f - 19930.3704f)));
+}
+
 static inline float_vector
 sigmoid_positive_ps(float_vector xin)
 {
-    union {
-        int_vector i;
-        int32_t i32[VEC_SIZE];
-    } i;
-    float_vector ex;
-    float *ex_elem = (float *) &ex;
-#if defined(USE_AVX)
-    float_vector x1 = _mm256_min_ps(xin, tens.ps);
-#elif defined(HAVE_SSE)
-    float_vector x1 = _mm_min_ps(xin, tens.ps);
-#else
-    float_vector x1 = vminq_f32(xin, tens.ps);
-    float_vector rec;
-#endif
+    const float_vector x1 = sigmoid_denominator_ps(xin);
 
 #if defined(USE_AVX)
-    x1 = _mm256_mul_ps(x1, tens.ps);
-    i.i = _mm256_cvttps_epi32(x1);
-#elif defined(HAVE_SSE)
-    x1 = _mm_mul_ps(x1, tens.ps);
-    i.i = _mm_cvttps_epi32(x1);
-#else
-    x1 = vmulq_f32(x1, tens.ps);
-    i.i = vcvtq_s32_f32(x1);
-#endif
-    ex_elem[0] = e[i.i32[0]];
-    ex_elem[1] = e[i.i32[1]];
-    ex_elem[2] = e[i.i32[2]];
-    ex_elem[3] = e[i.i32[3]];
-#if defined(USE_AVX)
-    ex_elem[4] = e[i.i32[4]];
-    ex_elem[5] = e[i.i32[5]];
-    ex_elem[6] = e[i.i32[6]];
-    ex_elem[7] = e[i.i32[7]];
-#endif
-
-#if defined(USE_AVX)
-    x1 = _mm256_sub_ps(x1, _mm256_cvtepi32_ps(i.i));
-    x1 = _mm256_add_ps(x1, tens.ps);
-#if defined(USE_FMA3)
-    x1 = _mm256_fmadd_ps(x1, ex, ones.ps);
-#else
-    x1 = _mm256_mul_ps(x1, ex);
-    x1 = _mm256_add_ps(x1, ones.ps);
-#endif
 #ifdef __FAST_MATH__
     return _mm256_rcp_ps(x1);
 #else
     return _mm256_div_ps(ones.ps, x1);
 #endif
 #elif defined(HAVE_SSE)
-    x1 = _mm_sub_ps(x1, _mm_cvtepi32_ps(i.i));
-    x1 = _mm_add_ps(x1, tens.ps);
-    x1 = _mm_mul_ps(x1, ex);
-    x1 = _mm_add_ps(x1, ones.ps);
 #ifdef __FAST_MATH__
     return _mm_rcp_ps(x1);
 #else
     return _mm_div_ps(ones.ps, x1);
 #endif
 #else
-    x1 = vsubq_f32(x1, vcvtq_f32_s32(i.i));
-    x1 = vaddq_f32(x1, tens.ps);
-    x1 = vmulq_f32(x1, ex);
-    x1 = vaddq_f32(x1, ones.ps);
-
     /* TODO: Check how many Newton-Raphson iterations are needed to match x86 rcp and div accuracy */
-#ifdef __FAST_MATH__
-    rec = vrecpeq_f32(x1);
-    return vmulq_f32(vrecpsq_f32(x1, rec), rec);
-#else
-    rec = vrecpeq_f32(x1);
+    float_vector rec = vrecpeq_f32(x1);
+
+#ifndef __FAST_MATH__
     rec = vmulq_f32(vrecpsq_f32(x1, rec), rec);
-    return vmulq_f32(vrecpsq_f32(x1, rec), rec);
 #endif
+    return vmulq_f32(vrecpsq_f32(x1, rec), rec);
 #endif
 }
 
@@ -264,41 +281,6 @@ sigmoid_ps(float_vector xin)
 
 #endif                          // USE_SSE2 or USE_AVX
 
-/* Short names for the few vector operations used below */
-
-#if defined(USE_AVX)
-#define VEC_SET1(x) _mm256_set1_ps(x)
-#define VEC_LOAD(p) _mm256_load_ps(p)
-#define VEC_STORE(p, v) _mm256_store_ps(p, v)
-#define VEC_LOADU(p) _mm256_loadu_ps(p)
-#define VEC_STOREU(p, v) _mm256_storeu_ps(p, v)
-#define VEC_ADD(a, b) _mm256_add_ps(a, b)
-#define VEC_MUL(a, b) _mm256_mul_ps(a, b)
-#if defined(USE_FMA3)
-#define VEC_MULTADD(a, b, c) _mm256_fmadd_ps(a, b, c)
-#else
-#define VEC_MULTADD(a, b, c) _mm256_add_ps(c, _mm256_mul_ps(a, b))
-#endif
-#elif defined(HAVE_SSE)
-#define VEC_SET1(x) _mm_set1_ps(x)
-#define VEC_LOAD(p) _mm_load_ps(p)
-#define VEC_STORE(p, v) _mm_store_ps(p, v)
-#define VEC_LOADU(p) _mm_loadu_ps(p)
-#define VEC_STOREU(p, v) _mm_storeu_ps(p, v)
-#define VEC_ADD(a, b) _mm_add_ps(a, b)
-#define VEC_MUL(a, b) _mm_mul_ps(a, b)
-#define VEC_MULTADD(a, b, c) _mm_add_ps(c, _mm_mul_ps(a, b))
-#else
-#define VEC_SET1(x) vdupq_n_f32(x)
-#define VEC_LOAD(p) vld1q_f32(p)
-#define VEC_STORE(p, v) vst1q_f32(p, v)
-#define VEC_LOADU(p) vld1q_f32(p)
-#define VEC_STOREU(p, v) vst1q_f32(p, v)
-#define VEC_ADD(a, b) vaddq_f32(a, b)
-#define VEC_MUL(a, b) vmulq_f32(a, b)
-#define VEC_MULTADD(a, b, c) vaddq_f32(c, vmulq_f32(a, b))
-#endif
-
 /* List the inputs that are different from those in arBase[] in aiInput[] and
  * by how much in arDiff[]. Return how many there are. If arBase is NULL,
  * these are the inputs that are not zero (typically 1 in 5). */
@@ -312,16 +294,24 @@ ActiveInputs(const float arInput[], const float arBase[], const unsigned int cIn
     unsigned int k;
 
 #if defined(HAVE___BUILTIN_CLZ) && (defined(USE_AVX) || defined(HAVE_SSE))
-    for (; i + VEC_SIZE <= cInput; i += VEC_SIZE) {
+    while (i + VEC_SIZE <= cInput) {
+        /* 64 inputs at a time */
+        const unsigned int iFirst = i;
+        uint64_t m = 0;
+
+        for (; i < iFirst + 64 && i + VEC_SIZE <= cInput; i += VEC_SIZE) {
 #if defined(USE_AVX)
-        const __m256 base = arBase ? _mm256_loadu_ps(arBase + i) : _mm256_setzero_ps();
-        unsigned int m = (unsigned int) _mm256_movemask_ps(_mm256_cmp_ps(_mm256_load_ps(arInput + i), base, _CMP_NEQ_UQ));
+            const __m256 base = arBase ? _mm256_loadu_ps(arBase + i) : _mm256_setzero_ps();
+            const int n = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_load_ps(arInput + i), base, _CMP_NEQ_UQ));
 #else
-        const __m128 base = arBase ? _mm_loadu_ps(arBase + i) : _mm_setzero_ps();
-        unsigned int m = (unsigned int) _mm_movemask_ps(_mm_cmpneq_ps(_mm_load_ps(arInput + i), base));
+            const __m128 base = arBase ? _mm_loadu_ps(arBase + i) : _mm_setzero_ps();
+            const int n = _mm_movemask_ps(_mm_cmpneq_ps(_mm_load_ps(arInput + i), base));
 #endif
+            m |= (uint64_t) (unsigned int) n << (i - iFirst);
+        }
+
         for (; m; m &= m - 1)
-            aiInput[c++] = i + (unsigned int) __builtin_ctz(m);
+            aiInput[c++] = iFirst + (unsigned int) __builtin_ctzll(m);
     }
 #endif
 
