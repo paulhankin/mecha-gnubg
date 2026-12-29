@@ -1727,53 +1727,29 @@ SanityCheck(const TanBoard anBoard, float arOutput[])
     g_assert(arOutput[OUTPUT_LOSEGAMMON] >= 0.0f && arOutput[OUTPUT_LOSEGAMMON] <= 1.0f);
     g_assert(arOutput[OUTPUT_LOSEBACKGAMMON] >= 0.0f && arOutput[OUTPUT_LOSEBACKGAMMON] <= 1.0f);
 
-    ac[0] = ac[1] = anBack[0] = anBack[1] = anCross[0] = anCross[1] = 0;
-    anGammonCross[0] = anGammonCross[1] = 1;
-
     for (j = 0; j < 2; j++) {
-        for (i = 0, nciq = 0; i < 6; i++)
-            if (anBoard[j][i]) {
-                anBack[j] = i;
-                nciq += anBoard[j][i];
-            }
-        ac[j] = anCross[j] = nciq;
+        ac[j] = 0;
+        for (i = 0; i < 25; i++)
+            ac[j] += (int) anBoard[j][i];
 
-        for (i = 6, nciq = 0; i < 12; i++)
-            if (anBoard[j][i]) {
-                anBack[j] = i;
-                nciq += anBoard[j][i];
-            }
-        ac[j] += nciq;
-        anCross[j] += 2 * nciq;
-        anGammonCross[j] += nciq;
-
-        for (i = 12, nciq = 0; i < 18; i++)
-            if (anBoard[j][i]) {
-                anBack[j] = i;
-                nciq += anBoard[j][i];
-            }
-        ac[j] += nciq;
-        anCross[j] += 3 * nciq;
-        anGammonCross[j] += 2 * nciq;
-
-        for (i = 18, nciq = 0; i < 24; i++)
-            if (anBoard[j][i]) {
-                anBack[j] = i;
-                nciq += anBoard[j][i];
-            }
-        ac[j] += nciq;
-        anCross[j] += 4 * nciq;
-        anGammonCross[j] += 3 * nciq;
-
-        if (anBoard[j][24]) {
-            anBack[j] = 24;
-            ac[j] += anBoard[j][24];
-            anCross[j] += 5 * anBoard[j][24];
-            anGammonCross[j] += 4 * anBoard[j][24];
-        }
+        for (i = 24; i > 0 && !anBoard[j][i]; i--);
+        anBack[j] = i;
     }
 
     fContact = anBack[0] + anBack[1] >= 24;
+
+    /* The crossovers don't matter as long as there is contact */
+    anCross[0] = anCross[1] = 0;
+    anGammonCross[0] = anGammonCross[1] = 1;
+
+    if (unlikely(!fContact)) {
+        for (j = 0; j < 2; j++)
+            for (i = 0; i <= anBack[j]; i++) {
+                nciq = (int) anBoard[j][i];
+                anCross[j] += (i / 6 + 1) * nciq;
+                anGammonCross[j] += (i / 6) * nciq;
+            }
+    }
 
     if (unlikely(!fContact)) {
         for (i = 0; i < 2; i++)
