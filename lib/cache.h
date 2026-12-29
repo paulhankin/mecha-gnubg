@@ -68,9 +68,49 @@ int CacheResize(evalCache * pc, unsigned int cNew);
 
 #define CACHEHIT ((uint32_t)-1)
 
-/* returns a value which is passed to CacheAdd (if a miss) */
-uint32_t CacheLookupWithLocking(evalCache * pc, const cacheNodeDetail * e, float *arOut, float *arCubeful);
-uint32_t CacheLookupNoLocking(evalCache * pc, const cacheNodeDetail * e, float *arOut, float *arCubeful);
+#if defined(HAVE_FUNC_ATTRIBUTE_PURE)
+uint32_t GetHashKey(uint32_t hashMask, const cacheNodeDetail * e) __attribute((pure));
+#else
+uint32_t GetHashKey(uint32_t hashMask, const cacheNodeDetail * e);
+#endif
+
+/* Look for *e at l, its GetHashKey().
+ * Returns a value which is passed to CacheAdd (if a miss) */
+uint32_t CacheLookupHashedWithLocking(evalCache * pc, const cacheNodeDetail * e, uint32_t l, float *arOut,
+                                      float *arCubeful);
+uint32_t CacheLookupHashedNoLocking(evalCache * pc, const cacheNodeDetail * e, uint32_t l, float *arOut,
+                                    float *arCubeful);
+
+static inline uint32_t
+CacheLookupWithLocking(evalCache * pc, const cacheNodeDetail * e, float *arOut, float *arCubeful)
+{
+    return CacheLookupHashedWithLocking(pc, e, GetHashKey(pc->hashMask, e), arOut, arCubeful);
+}
+
+static inline uint32_t
+CacheLookupNoLocking(evalCache * pc, const cacheNodeDetail * e, float *arOut, float *arCubeful)
+{
+    return CacheLookupHashedNoLocking(pc, e, GetHashKey(pc->hashMask, e), arOut, arCubeful);
+}
+
+/* The cache is much larger than the processor's, so that most lookups have to
+ * wait for the main memory. When several of them are known in advance, start
+ * them all with this and the waits will overlap. */
+static inline void
+CachePrefetch(const evalCache * pc, uint32_t l)
+{
+#if defined(__GNUC__)
+    const char *p = (const char *) &pc->entries[l];
+
+    /* the entries are not aligned to the 64 bytes that are fetched at a time */
+    __builtin_prefetch(p, 1);
+    __builtin_prefetch(p + 64, 1);
+    __builtin_prefetch(p + sizeof(cacheNode) - 1, 1);
+#else
+    (void) pc;
+    (void) l;
+#endif
+}
 
 void CacheAddWithLocking(evalCache * pc, const cacheNodeDetail * e, uint32_t l);
 
@@ -89,12 +129,6 @@ void CacheDestroy(const evalCache * pc);
 
 #if CACHE_STATS
 void CacheStats(const evalCache * pc, unsigned int *pcLookup, unsigned int *pcHit, unsigned int *pcUsed);
-#endif
-
-#if defined(HAVE_FUNC_ATTRIBUTE_PURE)
-uint32_t GetHashKey(uint32_t hashMask, const cacheNodeDetail * e) __attribute((pure));
-#else
-uint32_t GetHashKey(uint32_t hashMask, const cacheNodeDetail * e);
 #endif
 
 #endif

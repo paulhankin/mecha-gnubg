@@ -188,10 +188,9 @@ GetHashKey(uint32_t hashMask, const cacheNodeDetail * restrict e)
 
 
 uint32_t
-CacheLookupWithLocking(evalCache * restrict pc, const cacheNodeDetail * restrict e, float * restrict arOut, float * restrict arCubeful)
+CacheLookupHashedWithLocking(evalCache * restrict pc, const cacheNodeDetail * restrict e, uint32_t l,
+                             float * restrict arOut, float * restrict arCubeful)
 {
-    uint32_t const l = GetHashKey(pc->hashMask, e);
-
 #if CACHE_STATS
 #if defined(USE_MULTITHREAD)
     MT_SafeInc(&pc->cLookup);
@@ -238,10 +237,9 @@ CacheLookupWithLocking(evalCache * restrict pc, const cacheNodeDetail * restrict
 }
 
 uint32_t
-CacheLookupNoLocking(evalCache * restrict pc, const cacheNodeDetail * restrict e, float *restrict arOut, float * restrict arCubeful)
+CacheLookupHashedNoLocking(evalCache * restrict pc, const cacheNodeDetail * restrict e, uint32_t l,
+                           float * restrict arOut, float * restrict arCubeful)
 {
-    uint32_t const l = GetHashKey(pc->hashMask, e);
-
 #if CACHE_STATS
     ++pc->cLookup;
 #endif

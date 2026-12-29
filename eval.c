@@ -223,6 +223,7 @@ f_GeneralEvaluationE GeneralEvaluationE = GeneralEvaluationENoLocking;
 #define EvaluatePositionCubeful4 EvaluatePositionCubeful4NoLocking
 #define CacheAdd CacheAddNoLocking
 #define CacheLookup CacheLookupNoLocking
+#define CacheLookupHashed CacheLookupHashedNoLocking
 
 static int EvaluatePositionCache(NNState * nnStates, const TanBoard anBoard, float arOutput[],
                                  cubeinfo * pci, const evalcontext * pecx, int nPlies, positionclass pc);
@@ -5421,6 +5422,7 @@ DoubleType(const int fDoubled, const int fMove, const int fTurn)
 #define EvaluatePositionCubeful4 EvaluatePositionCubeful4WithLocking
 #define CacheAdd CacheAddWithLocking
 #define CacheLookup CacheLookupWithLocking
+#define CacheLookupHashed CacheLookupHashedWithLocking
 
 static int EvaluatePositionCache(NNState * nnStates, const TanBoard anBoard, float arOutput[],
                                  cubeinfo * const pci, const evalcontext * pecx, int nPlies, positionclass pc);
@@ -5453,6 +5455,9 @@ static int ScoreMovesPruned(movelist * pml, const cubeinfo * pci, const evalcont
 #define MIN_PRUNE_MOVES 5
 #define MAX_PRUNE_MOVES (MIN_PRUNE_MOVES + 11)
 
+/* The pruning net's cache entries are fetched for this many moves at a time */
+#define PREFETCH_MOVES 32
+
 static SIMD_AVX_STACKALIGN void
 FindBestMoveInEval(NNState * nnStates, int const nDice0, int const nDice1, const TanBoard anBoardIn,
                    TanBoard anBoardOut, cubeinfo * const pci, const evalcontext * pec)
@@ -5462,6 +5467,7 @@ FindBestMoveInEval(NNState * nnStates, int const nDice0, int const nDice1, const
     positionclass evalClass = CLASS_OVER;
     unsigned int bmovesi[MAX_PRUNE_MOVES];
     unsigned int prune_moves;
+    uint32_t al[PREFETCH_MOVES];
 
     GenerateMoves(&ml, anBoardIn, nDice0, nDice1, FALSE);
 
@@ -5496,6 +5502,18 @@ FindBestMoveInEval(NNState * nnStates, int const nDice0, int const nDice1, const
         uint32_t l;
         move *const pm = &ml.amMoves[i];
 
+        ec.nEvalContext = 0;
+
+        if (i % PREFETCH_MOVES == 0) {
+            unsigned int j;
+
+            for (j = 0; j < PREFETCH_MOVES && i + j < ml.cMoves; j++) {
+                CopyKey(ml.amMoves[i + j].key, ec.key);
+                al[j] = GetHashKey(cpEval.hashMask, &ec);
+                CachePrefetch(&cpEval, al[j]);
+            }
+        }
+
         PositionFromKeySwapped(anBoardOut, &pm->key);
 
         pc = ClassifyPosition((ConstTanBoard) anBoardOut, VARIATION_STANDARD);
@@ -5507,8 +5525,7 @@ FindBestMoveInEval(NNState * nnStates, int const nDice0, int const nDice1, const
             break;
 
         CopyKey(pm->key, ec.key);
-        ec.nEvalContext = 0;
-        if ((l = CacheLookup(&cpEval, &ec, arOutput, NULL)) != CACHEHIT) {
+        if ((l = CacheLookupHashed(&cpEval, &ec, al[i % PREFETCH_MOVES], arOutput, NULL)) != CACHEHIT) {
             SSE_ALIGN(float arInput[NUM_PRUNING_INPUTS]);
 
             baseInputs((ConstTanBoard) anBoardOut, arInput);
@@ -5741,6 +5758,36 @@ ScoreMove(NNState * nnStates, move * pm, const cubeinfo * pci, const evalcontext
     return 0;
 }
 
+/* Fetch the cache entries that ScoreMove() is going to look up at 0-ply */
+
+static void
+PrefetchMove(const move * pm, const cubeinfo * pci, const evalcontext * pec)
+{
+    evalcache ec;
+    cubeinfo ci;
+    unsigned int i;
+
+    /* the position after the move, seen from the other side */
+    for (i = 0; i < 3; i++) {
+        ec.key.data[i] = pm->key.data[i + 3];
+        ec.key.data[i + 3] = pm->key.data[i];
+    }
+    ec.key.data[6] = (pm->key.data[6] >> 4) | ((pm->key.data[6] & 0x0f) << 4);
+
+    ci = *pci;
+    ci.fMove = !ci.fMove;
+
+    if (pec->fCubeful) {
+        ec.nEvalContext = EvalKey(pec, 0, &ci, TRUE);
+        CachePrefetch(&cEval, GetHashKey(cEval.hashMask, &ec));
+        /* the static evaluation it is made from */
+        ec.nEvalContext = EvalKey(&ecBasic, 0, &ci, FALSE);
+    } else
+        ec.nEvalContext = EvalKey(pec, 0, &ci, FALSE);
+
+    CachePrefetch(&cEval, GetHashKey(cEval.hashMask, &ec));
+}
+
 static int
 ScoreMoves(movelist * pml, const cubeinfo * pci, const evalcontext * pec, int nPlies)
 {
@@ -5757,6 +5804,13 @@ ScoreMoves(movelist * pml, const cubeinfo * pci, const evalcontext * pec, int nP
 
 
     for (i = 0; i < pml->cMoves; i++) {
+        if (nPlies == 0 && cCache && i % PREFETCH_MOVES == 0) {
+            unsigned int j;
+
+            for (j = i; j < i + PREFETCH_MOVES && j < pml->cMoves; j++)
+                PrefetchMove(&pml->amMoves[j], pci, pec);
+        }
+
         if (ScoreMove(nnStates, pml->amMoves + i, pci, pec, nPlies) < 0) {
             r = -1;
             break;
@@ -5791,6 +5845,10 @@ ScoreMovesPruned(movelist * pml, const cubeinfo * pci, const evalcontext * pec, 
 
     /* start incremental evaluations */
     nnStates[0].state = nnStates[1].state = nnStates[2].state = NNSTATE_INCREMENTAL;
+
+    if (cCache)
+        for (j = 0; j < prune_moves; j++)
+            PrefetchMove(&pml->amMoves[bmovesi[j]], pci, pec);
 
     for (j = 0; j < prune_moves; j++) {
 
