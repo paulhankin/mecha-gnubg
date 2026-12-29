@@ -2828,25 +2828,6 @@ SaveMoves(movelist * pml, movehash * pmh, unsigned int cMoves, unsigned int cPip
     g_assert(pml->cMoves < MAX_INCOMPLETE_MOVES);
 }
 
-static int
-LegalMove(const TanBoard anBoard, int iSrc, int nPips)
-{
-
-    int nBack;
-    const int iDest = iSrc - nPips;
-
-    if (iDest >= 0) {           /* Here we can do the Chris rule check */
-        return (anBoard[0][23 - iDest] < 2);
-    }
-    /* otherwise, attempting to bear off */
-
-    for (nBack = 24; nBack > 0; nBack--)
-        if (anBoard[1][nBack] > 0)
-            break;
-
-    return (nBack <= 5 && (iSrc == nBack || iDest == -1));
-}
-
 /* The part of ApplySubMove() that GenerateMovesSub() needs for a move known
  * to be legal. The move is played on the board itself. */
 
@@ -2884,52 +2865,70 @@ TakeBackSubMove(TanBoard anBoard, const int iSrc, const int nRoll, const int fHi
     anBoard[1][iSrc]++;
 }
 
+/* occupied: the points with chequers of the player on roll, bit 24 is the bar
+ * blocked:  the points where they can't move, as bits 6 to 29 for points 0 to
+ *           23 for the shifts below to be valid with any roll. These are the
+ *           same during the whole move, that can only remove blots. */
+
 static int
 GenerateMovesSub(movelist * pml, movehash * pmh, int anRoll[], int nMoveDepth,
-                 int iPip, int cPip, TanBoard anBoard, int anMoves[], int fPartial)
+                 int iPip, int cPip, TanBoard anBoard, int anMoves[], int fPartial,
+                 const unsigned int occupied, const unsigned int blocked)
 {
-    int i, fUsed = 0, fHit;
+    int fHit, nRoll;
+    unsigned int m;
 
     if (nMoveDepth > 3 || !anRoll[nMoveDepth])
         return TRUE;
 
-    if (anBoard[1][24]) {       /* on bar */
-        if (anBoard[0][anRoll[nMoveDepth] - 1] >= 2)
+    nRoll = anRoll[nMoveDepth];
+
+    if (occupied & (1u << 24)) {        /* on bar */
+        if (blocked & (1u << (24 - nRoll + 6)))
             return TRUE;
-
-        anMoves[nMoveDepth * 2] = 24;
-        anMoves[nMoveDepth * 2 + 1] = 24 - anRoll[nMoveDepth];
-
-        PlaySubMove(anBoard, 24, anRoll[nMoveDepth], &fHit);
-
-        if (GenerateMovesSub(pml, pmh, anRoll, nMoveDepth + 1, 23, cPip +
-                             anRoll[nMoveDepth], anBoard, anMoves, fPartial))
-            SaveMoves(pml, pmh, nMoveDepth + 1, cPip + anRoll[nMoveDepth], anMoves, (ConstTanBoard) anBoard, fPartial);
-
-        TakeBackSubMove(anBoard, 24, anRoll[nMoveDepth], fHit);
-
-        return fPartial;
+        m = 1u << 24;
     } else {
-        for (i = iPip; i >= 0; i--)
-            if (anBoard[1][i] && LegalMove((ConstTanBoard) anBoard, i, anRoll[nMoveDepth])) {
-                anMoves[nMoveDepth * 2] = i;
-                anMoves[nMoveDepth * 2 + 1] = i - anRoll[nMoveDepth];
+        /* the chequers that can move to a point that is not blocked */
+        m = occupied & ~((blocked >> 6) << nRoll) & ~((1u << nRoll) - 1);
 
-                PlaySubMove(anBoard, i, anRoll[nMoveDepth], &fHit);
+        if (!(occupied & 0xffffc0)) {
+            /* the ones that can bear off: with the exact roll, or from the
+             * rearmost point */
+            m |= occupied & (1u << (nRoll - 1));
+            if (occupied && msb32((int) occupied) < nRoll)
+                m |= 1u << msb32((int) occupied);
+        }
+        m &= (2u << iPip) - 1;
 
-                if (GenerateMovesSub(pml, pmh, anRoll, nMoveDepth + 1,
-                                     anRoll[0] == anRoll[1] ? i : 23,
-                                     cPip + anRoll[nMoveDepth], anBoard, anMoves, fPartial))
-                    SaveMoves(pml, pmh, nMoveDepth + 1, cPip +
-                              anRoll[nMoveDepth], anMoves, (ConstTanBoard) anBoard, fPartial);
-
-                TakeBackSubMove(anBoard, i, anRoll[nMoveDepth], fHit);
-
-                fUsed = 1;
-            }
+        if (!m)
+            return TRUE;
     }
 
-    return !fUsed || fPartial;
+    while (m) {
+        const int i = msb32((int) m);
+        const int iDest = i - nRoll;
+        unsigned int after = occupied;
+
+        m ^= 1u << i;
+
+        if (anBoard[1][i] == 1)
+            after ^= 1u << i;
+        if (iDest >= 0)
+            after |= 1u << iDest;
+
+        anMoves[nMoveDepth * 2] = i;
+        anMoves[nMoveDepth * 2 + 1] = iDest;
+
+        PlaySubMove(anBoard, i, nRoll, &fHit);
+
+        if (GenerateMovesSub(pml, pmh, anRoll, nMoveDepth + 1, (i < 24 && anRoll[0] == anRoll[1]) ? i : 23,
+                             cPip + nRoll, anBoard, anMoves, fPartial, after, blocked))
+            SaveMoves(pml, pmh, nMoveDepth + 1, cPip + nRoll, anMoves, (ConstTanBoard) anBoard, fPartial);
+
+        TakeBackSubMove(anBoard, i, nRoll, fHit);
+    }
+
+    return fPartial;
 }
 
 extern int
@@ -3016,6 +3015,13 @@ GenerateMoves(movelist * pml, const TanBoard anBoard, int n0, int n1, int fParti
     int anRoll[4], anMoves[8];
     TanBoard anBoardMove;       /* the moves are played on this, then taken back */
     movehash mh;
+    pointmasks apm[2];
+    unsigned int m, blocked = 0;
+
+    GetPointMasks(anBoard[0], &apm[0]);
+    GetPointMasks(anBoard[1], &apm[1]);
+    for (m = apm[0].made & 0xffffff; m; m &= m - 1)
+        blocked |= 1u << (23 - lsb32(m) + 6);
 
     memcpy(anBoardMove, anBoard, sizeof(anBoardMove));
     memset(mh.asFirst, 0, sizeof(mh.asFirst));
@@ -3027,12 +3033,14 @@ GenerateMoves(movelist * pml, const TanBoard anBoard, int n0, int n1, int fParti
 
     pml->cMoves = pml->cMaxMoves = pml->cMaxPips = pml->iMoveBest = 0;
     pml->amMoves = MT_Get_aMoves();
-    GenerateMovesSub(pml, &mh, anRoll, 0, 23, 0, anBoardMove, anMoves, fPartial);
+    GenerateMovesSub(pml, &mh, anRoll, 0, 23, 0, anBoardMove, anMoves, fPartial,
+                     apm[1].occupied, blocked);
 
     if (anRoll[0] != anRoll[1]) {
         swap(anRoll, anRoll + 1);
 
-        GenerateMovesSub(pml, &mh, anRoll, 0, 23, 0, anBoardMove, anMoves, fPartial);
+        GenerateMovesSub(pml, &mh, anRoll, 0, 23, 0, anBoardMove, anMoves, fPartial,
+                     apm[1].occupied, blocked);
     }
 
     return pml->cMoves;
