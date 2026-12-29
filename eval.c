@@ -234,6 +234,20 @@ GetPointMasks(const unsigned int anBoard[25], pointmasks * ppm)
     ppm->made = made;
 }
 
+/* The key of a position with the sides swapped */
+
+static inline void
+SwapKey(const positionkey * pkey, positionkey * pkeySwapped)
+{
+    unsigned int i;
+
+    for (i = 0; i < 3; i++) {
+        pkeySwapped->data[i] = pkey->data[i + 3];
+        pkeySwapped->data[i + 3] = pkey->data[i];
+    }
+    pkeySwapped->data[6] = (pkey->data[6] >> 4) | ((pkey->data[6] & 0x0f) << 4);
+}
+
 #if !defined(LOCKING_VERSION)
 
 f_FindnSaveBestMoves FindnSaveBestMoves = FindnSaveBestMovesNoLocking;
@@ -254,8 +268,8 @@ f_GeneralEvaluationE GeneralEvaluationE = GeneralEvaluationENoLocking;
 #define GeneralEvaluationEPlied GeneralEvaluationEPliedNoLocking
 #define EvaluatePositionCubeful3 EvaluatePositionCubeful3NoLocking
 #define ScoreMoves ScoreMovesNoLocking
-#define ScoreMovesPruned ScoreMovesPrunedNoLocking
-#define FindBestMoveInEval FindBestMoveInEvalNoLocking
+#define FindBestMovesInEval FindBestMovesInEvalNoLocking
+#define PruneMoves PruneMovesNoLocking
 #define GeneralEvaluationEPliedCubeful GeneralEvaluationEPliedCubefulNoLocking
 #define EvaluatePositionCubeful4 EvaluatePositionCubeful4NoLocking
 
@@ -850,41 +864,27 @@ HighestBit(const unsigned int m)
     return msb32((int) (m << 1 | 1)) - 1;
 }
 
-/* What a roll hits */
+/* The rolls that are not doubles, followed by the doubles */
 
-typedef struct {
-    int nChequers;              /* number of chequers */
-    int nPips;                  /* most pips the opponent loses */
-} rollhits;
+static const int aanDice[21][2] = {
+    {1, 2}, {1, 3}, {2, 3}, {1, 4}, {2, 4}, {3, 4}, {1, 5}, {2, 5},
+    {3, 5}, {4, 5}, {1, 6}, {2, 6}, {3, 6}, {4, 6}, {5, 6},
+    {1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}, {6, 6}
+};
 
-/* Add an indirect shot, from the most advanced of the points of mHit, if any.
- * mBlots are the points between it and the blot where there may be another
- * one that is hit on the way. */
+/* The rolls with a combination shot from n pips away: 2 dice that are not a
+ * double, or 2, 3 or 4 times the same number */
 
-static inline void
-AddIndirectShot(rollhits * prh, const unsigned int mHit, const int nPips, const unsigned int mWay,
-                const unsigned int blotsOpp)
-{
-    const int f = mHit != 0;
-    const int k = HighestBit(mHit);
-
-    prh->nChequers += f & (prh->nChequers == 0);
-    prh->nPips = MAX(prh->nPips, k - nPips + 1);
-    prh->nChequers += f & (((blotsOpp >> (23 - k)) & mWay) != 0);
-}
-
-/* The same, but only from the bar */
-
-static inline void
-AddIndirectShotFromBar(rollhits * prh, const unsigned int mHit, const int nPips, const unsigned int mWay,
-                       const unsigned int blotsOpp)
-{
-    const int f = (mHit >> 24) & 1;
-
-    prh->nChequers += f & (prh->nChequers == 0);
-    prh->nPips = MAX(prh->nPips, f * (25 - nPips));
-    prh->nChequers += f & (((blotsOpp >> 1) & mWay) != 0);
-}
+static const unsigned int amCombinations[25] = {
+#define ROLL(i) (1u << (i))
+#define DOUBLE(n) (1u << (14 + (n)))
+    0, 0, DOUBLE(1), ROLL(0) | DOUBLE(1), ROLL(1) | DOUBLE(1) | DOUBLE(2), ROLL(2) | ROLL(3),
+    ROLL(4) | ROLL(6) | DOUBLE(2) | DOUBLE(3), ROLL(5) | ROLL(7) | ROLL(10), ROLL(8) | ROLL(11) | DOUBLE(2) | DOUBLE(4),
+    ROLL(9) | ROLL(12) | DOUBLE(3), ROLL(13) | DOUBLE(5), ROLL(14), DOUBLE(3) | DOUBLE(4) | DOUBLE(6), 0, 0,
+    DOUBLE(5), DOUBLE(4), 0, DOUBLE(6), 0, DOUBLE(5), 0, 0, 0, DOUBLE(6)
+#undef ROLL
+#undef DOUBLE
+};
 
 /* The inputs about the opponent's blots that we can hit. For each number of
  * pips n, "hitters & (blots << n)" is all the points that hit something from
@@ -893,20 +893,17 @@ AddIndirectShotFromBar(rollhits * prh, const unsigned int mHit, const int nPips,
 static void
 HittingShots(const unsigned int anBoard[25], const pointmasks * ppm, const pointmasks * ppmOpp, float afInput[])
 {
-    /* the 15 rolls that are not doubles */
-    static const int aanDice[15][2] = {
-        {1, 2}, {1, 3}, {2, 3}, {1, 4}, {2, 4}, {3, 4}, {1, 5}, {2, 5},
-        {3, 5}, {4, 5}, {1, 6}, {2, 6}, {3, 6}, {4, 6}, {5, 6}
-    };
-
     const unsigned int blotsOpp = ppmOpp->occupied & ~ppmOpp->made;
     unsigned int hitters = ppm->occupied;
     unsigned int blots = 0;     /* the ones to hit, seen from our side */
     unsigned int blocked = 0;   /* the points where we can't go */
+    unsigned int pips = 0;      /* bit n is whether there are shots from n pips away */
     unsigned int m;
     unsigned int amHit[7];
     int ak[7];
     int anDirectPips[7];
+    int anChequers[21];         /* for each roll, the number of chequers that are hit */
+    int anPips[21];             /* and the most pips that the opponent loses */
     int i, d;
     int np = 0, n1 = 0, n2 = 0;
 
@@ -925,9 +922,6 @@ HittingShots(const unsigned int anBoard[25], const pointmasks * ppm, const point
         return;
     }
 
-    for (m = ppmOpp->made & 0xffffff; m; m &= m - 1)
-        blocked |= 1u << (23 - lsb32(m));
-
     for (d = 1; d <= 6; d++)
         amHit[d] = hitters & (blots << d);
 
@@ -939,40 +933,19 @@ HittingShots(const unsigned int anBoard[25], const pointmasks * ppm, const point
             anDirectPips[d] = MAX(ak[d] - d + 1, 0);
         }
 
-        for (d = 1; d <= 6; d++) {
-            unsigned int mBlocked = 0, mWay = 0;
-            rollhits rh;
-
-            /* two of them if there are several direct shots */
-            rh.nChequers = (amHit[d] != 0) + ((amHit[d] & (amHit[d] - 1)) != 0);
-            rh.nPips = anDirectPips[d];
-
-            for (i = d; i <= 3 * d; i += d) {
-                mBlocked |= blocked >> i;
-                mWay |= 1u << i;
-                AddIndirectShot(&rh, hitters & ((blots & ~mBlocked) << (i + d)), i + d, mWay, blotsOpp);
-            }
-
-            np += rh.nPips;
-            n1 += rh.nChequers > 0;
-            n2 += rh.nChequers > 1;
-        }
-
         for (i = 0; i < 15; i++) {
             const int d0 = aanDice[i][0], d1 = aanDice[i][1];
             const int k0 = ak[d0], k1 = ak[d1];
-            rollhits rh;
 
             /* the same chequer can't hit two blots with direct shots */
-            rh.nChequers = (k0 >= 0) + ((k1 >= 0) & ((k0 != k1) | (int) ((ppm->made << 1 >> (k1 + 1)) & 1)));
-            rh.nPips = MAX(anDirectPips[d0], anDirectPips[d1]);
+            anChequers[i] = (k0 >= 0) + ((k1 >= 0) & ((k0 != k1) | (int) ((ppm->made << 1 >> (k1 + 1)) & 1)));
+            anPips[i] = MAX(anDirectPips[d0], anDirectPips[d1]);
+        }
 
-            AddIndirectShot(&rh, hitters & ((blots & ~((blocked >> d0) & (blocked >> d1))) << (d0 + d1)), d0 + d1,
-                            1u << d0 | 1u << d1, blotsOpp);
-
-            np += 2 * rh.nPips;
-            n1 += 2 * (rh.nChequers > 0);
-            n2 += 2 * (rh.nChequers > 1);
+        for (d = 1; d <= 6; d++) {
+            /* two of them if there are several direct shots */
+            anChequers[14 + d] = (amHit[d] != 0) + ((amHit[d] & (amHit[d] - 1)) != 0);
+            anPips[14 + d] = anDirectPips[d];
         }
     } else if (anBoard[24] == 1) {
         /* we have one on the bar. Another chequer can hit with one die if the
@@ -981,44 +954,27 @@ HittingShots(const unsigned int anBoard[25], const pointmasks * ppm, const point
         for (d = 1; d <= 6; d++)
             ak[d] = HighestBit(amHit[d] & 0xfffffe);
 
-        for (d = 1; d <= 6; d++) {
-            const int fBar = (amHit[d] >> 24) & 1;
-            const int fOther = (ak[d] >= 0) & !((ppmOpp->made >> (2 * d - 1)) & 1);
-            unsigned int mBlocked = 0, mWay = 0;
-            rollhits rh;
-
-            rh.nChequers = fBar + fOther;
-            rh.nPips = MAX(fBar * (25 - d), fOther * (ak[d] - d + 1));
-
-            for (i = d; i <= 3 * d; i += d) {
-                mBlocked |= blocked >> i;
-                mWay |= 1u << i;
-                AddIndirectShotFromBar(&rh, hitters & ((blots & ~mBlocked) << (i + d)), i + d, mWay, blotsOpp);
-            }
-
-            np += rh.nPips;
-            n1 += rh.nChequers > 0;
-            n2 += rh.nChequers > 1;
-        }
-
         for (i = 0; i < 15; i++) {
             const int d0 = aanDice[i][0], d1 = aanDice[i][1];
             const int fBar0 = (amHit[d0] >> 24) & 1, fBar1 = (amHit[d1] >> 24) & 1;
             const int fOther0 = (ak[d0] >= 0) & !((ppmOpp->made >> (d1 - 1)) & 1);
             const int fOther1 = (ak[d1] >= 0) & !fOther0 & !((ppmOpp->made >> (d0 - 1)) & 1);
-            rollhits rh;
 
-            rh.nChequers = fBar0 + fBar1 + fOther0 + fOther1;
-            rh.nPips = MAX(MAX(fBar0 * (25 - d0), fBar1 * (25 - d1)),
-                           MAX(fOther0 * (ak[d0] - d0 + 1), fOther1 * (ak[d1] - d1 + 1)));
-
-            AddIndirectShotFromBar(&rh, hitters & ((blots & ~((blocked >> d0) & (blocked >> d1))) << (d0 + d1)),
-                                   d0 + d1, 1u << d0 | 1u << d1, blotsOpp);
-
-            np += 2 * rh.nPips;
-            n1 += 2 * (rh.nChequers > 0);
-            n2 += 2 * (rh.nChequers > 1);
+            anChequers[i] = fBar0 + fBar1 + fOther0 + fOther1;
+            anPips[i] = MAX(MAX(fBar0 * (25 - d0), fBar1 * (25 - d1)),
+                            MAX(fOther0 * (ak[d0] - d0 + 1), fOther1 * (ak[d1] - d1 + 1)));
         }
+
+        for (d = 1; d <= 6; d++) {
+            const int fBar = (amHit[d] >> 24) & 1;
+            const int fOther = (ak[d] >= 0) & !((ppmOpp->made >> (2 * d - 1)) & 1);
+
+            anChequers[14 + d] = fBar + fOther;
+            anPips[14 + d] = MAX(fBar * (25 - d), fOther * (ak[d] - d + 1));
+        }
+
+        /* the only one that can hit with a combination */
+        hitters &= 1u << 24;
     } else {
         /* we have more than one on the bar --
          * count only direct shots from point 24 */
@@ -1037,6 +993,56 @@ HittingShots(const unsigned int anBoard[25], const pointmasks * ppm, const point
             np += 2 * MAX(fBar0 * (25 - d0), fBar1 * (25 - d1));
             n1 += 2 * (fBar0 | fBar1);
             n2 += 2 * (fBar0 & fBar1);
+        }
+    }
+
+    if (anBoard[24] < 2) {
+        /* Add the combination shots, from the most advanced of the chequers
+         * that have them, unless they are blocked. Most pairs of rolls and
+         * distances have none: only look at the others. */
+
+        for (m = blots; m; m &= m - 1)
+            pips |= hitters >> lsb32(m);
+
+        for (m = ppmOpp->made & 0xffffff; m; m &= m - 1)
+            blocked |= 1u << (23 - lsb32(m));
+
+        for (pips &= 0x1159ffc; pips; pips &= pips - 1) {
+            const int n = lsb32(pips);
+            const unsigned int mFrom = hitters & (blots << n);
+
+            for (m = amCombinations[n]; m; m &= m - 1) {
+                const int iRoll = lsb32(m);
+                const int d0 = aanDice[iRoll][0], d1 = aanDice[iRoll][1];
+                unsigned int mBlocked = blocked >> d0, mWay = 1u << d0 | 1u << d1;
+                unsigned int mHit;
+                int f, k;
+
+                if (iRoll < 15)
+                    mBlocked &= blocked >> d1;
+                else
+                    for (i = 2 * d0; i < n; i += d0) {
+                        mBlocked |= blocked >> i;
+                        mWay |= 1u << i;
+                    }
+
+                mHit = mFrom & ~(mBlocked << n);
+                f = mHit != 0;
+                k = HighestBit(mHit);
+
+                /* another blot that is hit on the way counts too */
+                anChequers[iRoll] += f & (anChequers[iRoll] == 0);
+                anPips[iRoll] = MAX(anPips[iRoll], k - n + 1);
+                anChequers[iRoll] += f & (((blotsOpp >> (k == 24 ? 1 : 23 - k)) & mWay) != 0);
+            }
+        }
+
+        for (i = 0; i < 21; i++) {
+            const int w = (i < 15) ? 2 : 1;
+
+            np += w * anPips[i];
+            n1 += w * (anChequers[i] > 0);
+            n2 += w * (anChequers[i] > 1);
         }
     }
 
@@ -5193,8 +5199,8 @@ DoubleType(const int fDoubled, const int fMove, const int fTurn)
 #define GeneralEvaluationEPlied GeneralEvaluationEPliedWithLocking
 #define EvaluatePositionCubeful3 EvaluatePositionCubeful3WithLocking
 #define ScoreMoves ScoreMovesWithLocking
-#define ScoreMovesPruned ScoreMovesPrunedWithLocking
-#define FindBestMoveInEval FindBestMoveInEvalWithLocking
+#define FindBestMovesInEval FindBestMovesInEvalWithLocking
+#define PruneMoves PruneMovesWithLocking
 #define GeneralEvaluationEPliedCubeful GeneralEvaluationEPliedCubefulWithLocking
 #define EvaluatePositionCubeful4 EvaluatePositionCubeful4WithLocking
 
@@ -5216,8 +5222,8 @@ static int EvaluatePositionCubeful3(NNState * nnStates, const TanBoard anBoard, 
 /* Functions that have both locking and non-locking versions below here */
 
 static int ScoreMoves(movelist * pml, const cubeinfo * pci, const evalcontext * pec, int nPlies);
-static int ScoreMovesPruned(movelist * pml, const cubeinfo * pci, const evalcontext * pec, unsigned int *bmovesi,
-                            unsigned int prune_moves);
+static int EvaluatePositionFull(NNState * nnStates, const TanBoard anBoard, float arOutput[],
+                                cubeinfo * pci, const evalcontext * pec, unsigned int nPlies, positionclass pc);
 /*
  * The pruning nets select the best MIN_PRUNE_MOVES +
  * floor(log2(number of legal moves)) moves instead of 10 as they used
@@ -5232,55 +5238,41 @@ static int ScoreMovesPruned(movelist * pml, const cubeinfo * pci, const evalcont
 /* The cache entries are fetched for this many moves at a time */
 #define PREFETCH_MOVES 32
 
-static SIMD_AVX_STACKALIGN void
-FindBestMoveInEval(NNState * nnStates, int const nDice0, int const nDice1, const TanBoard anBoardIn,
-                   TanBoard anBoardOut, cubeinfo * const pci, const evalcontext * pec)
+/* Choose the best moves of a list with the pruning nets. Put their numbers in
+ * bmovesi[] and return how many there are, or 0 if the list has positions of
+ * different classes: these nets can't compare them. */
+
+static SIMD_AVX_STACKALIGN unsigned int
+PruneMoves(NNState * nnStates, movelist * pml, cubeinfo * const pci, unsigned int bmovesi[MAX_PRUNE_MOVES])
 {
     unsigned int i;
-    movelist ml;
+    TanBoard anBoard;
     positionclass evalClass = CLASS_OVER;
-    unsigned int bmovesi[MAX_PRUNE_MOVES];
-    unsigned int prune_moves;
-
-    GenerateMoves(&ml, anBoardIn, nDice0, nDice1, FALSE);
-
-    if (ml.cMoves == 0) {
-        /* no legal moves */
-        return;
-    }
-
-    if (ml.cMoves == 1) {
-        /* forced move */
-        ml.iMoveBest = 0;
-        PositionFromKey(anBoardOut, &ml.amMoves[ml.iMoveBest].key);
-        return;
-    }
-
     /* LogCube() is floor(log2()) */
-    prune_moves = MIN_PRUNE_MOVES + LogCube(ml.cMoves);
+    const unsigned int prune_moves = MIN_PRUNE_MOVES + LogCube(pml->cMoves);
 
-    if (ml.cMoves <= prune_moves) {
-        ScoreMoves(&ml, pci, pec, 0);
-        PositionFromKey(anBoardOut, &ml.amMoves[ml.iMoveBest].key);
-        return;
+    if (pml->cMoves <= prune_moves) {
+        for (i = 0; i < pml->cMoves; i++)
+            bmovesi[i] = i;
+        return pml->cMoves;
     }
 
     pci->fMove = !pci->fMove;
     bmovesi[0] = 0;
 
-    for (i = 0; i < ml.cMoves; i++) {
+    for (i = 0; i < pml->cMoves; i++) {
         const neuralnet *const nets[] = { &nnpRace, &nnpCrashed, &nnpContact };
         positionclass pc;
         SSE_ALIGN(float arOutput[NUM_OUTPUTS]);
-        move *const pm = &ml.amMoves[i];
+        move *const pm = &pml->amMoves[i];
 #if !defined(USE_SIMD_INSTRUCTIONS)
         evalcache ec;
         cacheHash h;
 #endif
 
-        PositionFromKeySwapped(anBoardOut, &pm->key);
+        PositionFromKeySwapped(anBoard, &pm->key);
 
-        pc = ClassifyPosition((ConstTanBoard) anBoardOut, VARIATION_STANDARD);
+        pc = ClassifyPosition((ConstTanBoard) anBoard, VARIATION_STANDARD);
         if (i == 0) {
             if (pc < CLASS_RACE)
                 break;
@@ -5296,18 +5288,18 @@ FindBestMoveInEval(NNState * nnStates, int const nDice0, int const nDice1, const
             unsigned int aOccupied[2];
 
             (void) nnStates;    /* silence compiler warning */
-            GetPointMasks(anBoardOut[0], &apm[0]);
-            GetPointMasks(anBoardOut[1], &apm[1]);
+            GetPointMasks(anBoard[0], &apm[0]);
+            GetPointMasks(anBoard[1], &apm[1]);
             aOccupied[0] = apm[0].occupied;
             aOccupied[1] = apm[1].occupied;
 
-            NeuralNetEvaluateBoardSSE(nets[pc - CLASS_RACE], (ConstTanBoard) anBoardOut, aOccupied, arOutput);
+            NeuralNetEvaluateBoardSSE(nets[pc - CLASS_RACE], (ConstTanBoard) anBoard, aOccupied, arOutput);
             if (pc == CLASS_RACE)
                 /* special evaluation of backgammons
                  * overrides net output */
-                EvalRaceBG((ConstTanBoard) anBoardOut, arOutput, VARIATION_STANDARD);
+                EvalRaceBG((ConstTanBoard) anBoard, arOutput, VARIATION_STANDARD);
 
-            SanityCheck((ConstTanBoard) anBoardOut, arOutput);
+            SanityCheck((ConstTanBoard) anBoard, arOutput);
         }
 #else
         CopyKey(pm->key, ec.key);
@@ -5317,16 +5309,16 @@ FindBestMoveInEval(NNState * nnStates, int const nDice0, int const nDice1, const
         if (!CacheLookup(&cpEval, h, arOutput, NULL)) {
             float arInput[NUM_PRUNING_INPUTS];
 
-            baseInputs((ConstTanBoard) anBoardOut, arInput);
+            baseInputs((ConstTanBoard) anBoard, arInput);
             if (nnStates)
                 nnStates[pc - CLASS_RACE].state = (i == 0) ? NNSTATE_INCREMENTAL : NNSTATE_DONE;
             NeuralNetEvaluate(nets[pc - CLASS_RACE], arInput, arOutput, nnStates);
             if (pc == CLASS_RACE)
                 /* special evaluation of backgammons
                  * overrides net output */
-                EvalRaceBG((ConstTanBoard) anBoardOut, arOutput, VARIATION_STANDARD);
+                EvalRaceBG((ConstTanBoard) anBoard, arOutput, VARIATION_STANDARD);
 
-            SanityCheck((ConstTanBoard) anBoardOut, arOutput);
+            SanityCheck((ConstTanBoard) anBoard, arOutput);
 
             memcpy(ec.ar, arOutput, sizeof(float) * NUM_OUTPUTS);
             ec.ar[5] = 0.f;
@@ -5336,15 +5328,15 @@ FindBestMoveInEval(NNState * nnStates, int const nDice0, int const nDice1, const
         pm->rScore = UtilityME(arOutput, pci);
         if (i < prune_moves) {
             bmovesi[i] = i;
-            if (pm->rScore > ml.amMoves[bmovesi[0]].rScore) {
+            if (pm->rScore > pml->amMoves[bmovesi[0]].rScore) {
                 bmovesi[i] = bmovesi[0];
                 bmovesi[0] = i;
             }
-        } else if (pm->rScore < ml.amMoves[bmovesi[0]].rScore) {
+        } else if (pm->rScore < pml->amMoves[bmovesi[0]].rScore) {
             unsigned int m = 0, k;
             bmovesi[0] = i;
             for (k = 1; k < prune_moves; ++k) {
-                if (ml.amMoves[bmovesi[k]].rScore > ml.amMoves[bmovesi[m]].rScore) {
+                if (pml->amMoves[bmovesi[k]].rScore > pml->amMoves[bmovesi[m]].rScore) {
                     m = k;
                 }
             }
@@ -5355,12 +5347,194 @@ FindBestMoveInEval(NNState * nnStates, int const nDice0, int const nDice1, const
 
     pci->fMove = !pci->fMove;
 
-    if (i == ml.cMoves)
-        ScoreMovesPruned(&ml, pci, pec, bmovesi, prune_moves);
-    else
-        ScoreMoves(&ml, pci, pec, 0);
+    return i == pml->cMoves ? prune_moves : 0;
+}
 
-    PositionFromKey(anBoardOut, &ml.amMoves[ml.iMoveBest].key);
+#define NUM_ROLLS 21
+#define MAX_CANDIDATES (NUM_ROLLS * MAX_PRUNE_MOVES)
+#define CANDIDATE_HASH_SIZE 1024        /* a power of 2, larger than MAX_CANDIDATES */
+
+/* The positions to evaluate to choose a move for each of the rolls. Different
+ * rolls often lead to the same ones. */
+
+typedef struct {
+    unsigned int c;
+    positionkey akey[MAX_CANDIDATES];
+    cacheHash ah[MAX_CANDIDATES];       /* where the static evaluations are in the cache */
+    float arScore[MAX_CANDIDATES];
+    float arScore2[MAX_CANDIDATES];
+    unsigned short aiHash[CANDIDATE_HASH_SIZE]; /* 1 + the number of a position, or 0 */
+} candidates;
+
+/* Return the number of the position after a move, and add it if it is not
+ * there yet. nEvalContext is that of the static evaluations. */
+
+static unsigned int
+AddCandidate(candidates * pc, const positionkey * pkey, const int nEvalContext)
+{
+    evalcache ec;
+    cacheHash h;
+    unsigned int i;
+
+    SwapKey(pkey, &ec.key);
+    ec.nEvalContext = nEvalContext;
+    h = CacheGetHash(&ec);
+
+    for (i = (unsigned int) h.nCheck;; i++) {
+        unsigned short *const pi = &pc->aiHash[i & (CANDIDATE_HASH_SIZE - 1)];
+
+        if (*pi == 0) {
+            CopyKey(*pkey, pc->akey[pc->c]);
+            pc->ah[pc->c] = h;
+            *pi = (unsigned short) ++pc->c;
+            if (cCache)
+                CachePrefetch(&cEval, h);
+            return pc->c - 1;
+        }
+        if (EqualKeys(*pkey, pc->akey[*pi - 1]))
+            return *pi - 1u;
+    }
+}
+
+/* Find the best move at 0-ply for all the rolls (1-1, 2-1, 2-2, 3-1...). It
+ * is faster to evaluate all their moves together than one roll at a time: no
+ * position is evaluated twice and they all have most of the inputs of the
+ * nets in common. */
+
+static SIMD_AVX_STACKALIGN int
+FindBestMovesInEval(const TanBoard anBoardIn, TanBoard aanBoardOut[NUM_ROLLS], cubeinfo * const pci,
+                    const evalcontext * pec)
+{
+    NNState *const nnStates = MT_Get_nnState();
+    candidates cand;
+    unsigned short aai[NUM_ROLLS][MAX_PRUNE_MOVES];     /* the candidates for each roll... */
+    unsigned int ac[NUM_ROLLS]; /* ... and how many there are */
+    cubeinfo ciOpp = *pci;
+    cubeinfo aciStatic[2];
+    int nEvalContext;
+    unsigned int iRoll = 0, i, j;
+    int n0, n1;
+    int r = 0;                  /* return value */
+
+    ciOpp.fMove = !ciOpp.fMove;
+    nEvalContext = EvalKey(pec->fCubeful ? &ecBasic : pec, 0, &ciOpp, FALSE);
+    if (pec->fCubeful)
+        MakeCubePos(&ciOpp, 1, FALSE, aciStatic, FALSE);
+
+    cand.c = 0;
+    memset(cand.aiHash, 0, sizeof(cand.aiHash));
+
+    for (n0 = 1; n0 <= 6; n0++)
+        for (n1 = 1; n1 <= n0; n1++, iRoll++) {
+            movelist ml;
+            unsigned int bmovesi[MAX_PRUNE_MOVES];
+
+            GenerateMoves(&ml, anBoardIn, n0, n1, FALSE);
+            ac[iRoll] = 0;
+
+            if (ml.cMoves == 0) {
+                /* no legal moves */
+                memcpy(aanBoardOut[iRoll], anBoardIn, sizeof(TanBoard));
+                continue;
+            }
+
+            if (ml.cMoves == 1) {
+                /* forced move */
+                PositionFromKey(aanBoardOut[iRoll], &ml.amMoves[0].key);
+                continue;
+            }
+
+            ac[iRoll] = PruneMoves(nnStates, &ml, pci, bmovesi);
+
+            if (ac[iRoll] == 0) {
+                /* there may be too many moves to keep them for later */
+                if (ScoreMoves(&ml, pci, pec, 0))
+                    return -1;
+                PositionFromKey(aanBoardOut[iRoll], &ml.amMoves[ml.iMoveBest].key);
+                continue;
+            }
+
+            for (j = 0; j < ac[iRoll]; j++)
+                aai[iRoll][j] = (unsigned short) AddCandidate(&cand, &ml.amMoves[bmovesi[j]].key, nEvalContext);
+        }
+
+    /* start incremental evaluations */
+    nnStates[0].state = nnStates[1].state = nnStates[2].state = NNSTATE_INCREMENTAL;
+
+    for (i = 0; i < cand.c && !r; i++) {
+        TanBoard anBoard;
+        SSE_ALIGN(float arEval[NUM_ROLLOUT_OUTPUTS]);
+        positionclass pc;
+
+        PositionFromKeySwapped(anBoard, &cand.akey[i]);
+
+        pc = ClassifyPosition((ConstTanBoard) anBoard, VARIATION_STANDARD);
+
+        if (pc < CLASS_CRASHED)
+            r = GeneralEvaluationEPlied(nnStates, arEval, (ConstTanBoard) anBoard, &ciOpp, pec, 0);
+        else {
+            /* the same, without going through the cache for cubeful equities */
+            if (!cCache || !CacheLookup(&cEval, cand.ah[i], arEval, NULL)) {
+                r = EvaluatePositionFull(nnStates, (ConstTanBoard) anBoard, arEval, &ciOpp, &ecBasic, 0, pc);
+                if (cCache) {
+                    evalcache ec;
+
+                    memcpy(ec.ar, arEval, sizeof(float) * NUM_OUTPUTS);
+                    ec.ar[5] = 0.f;
+                    CacheAdd(&cEval, &ec, cand.ah[i]);
+                }
+            }
+
+            arEval[OUTPUT_EQUITY] = UtilityME(arEval, &ciOpp);
+            arEval[OUTPUT_CUBEFUL_EQUITY] = 0.0f;
+
+            if (pec->fCubeful) {
+                const float rCubeX = EvalEfficiency((ConstTanBoard) anBoard, pc, pec->nPlies);
+                float arCf[2];
+
+                for (j = 0; j < 2; j++)
+                    if (aciStatic[j].nCube > 0)
+                        arCf[j] = pci->nMatchTo ? Cl2CfMatch(arEval, &aciStatic[j], rCubeX) :
+                            Cl2CfMoney(arEval, &aciStatic[j], rCubeX);
+
+                GetECF3(&arEval[OUTPUT_CUBEFUL_EQUITY], 1, arCf, aciStatic);
+            }
+        }
+
+        InvertEvaluationR(arEval, &ciOpp);
+        cand.arScore2[i] = arEval[OUTPUT_EQUITY];
+
+        if (!pec->fCubeful)
+            cand.arScore[i] = arEval[OUTPUT_EQUITY];
+        else if (pci->nMatchTo)
+            cand.arScore[i] = mwc2eq(arEval[OUTPUT_CUBEFUL_EQUITY], pci);
+        else
+            cand.arScore[i] = arEval[OUTPUT_CUBEFUL_EQUITY];
+    }
+
+    nnStates[0].state = nnStates[1].state = nnStates[2].state = NNSTATE_NONE;
+
+    if (r)
+        return -1;
+
+    for (iRoll = 0; iRoll < NUM_ROLLS; iRoll++) {
+        unsigned int iBest;
+
+        if (ac[iRoll] == 0)
+            continue;
+
+        iBest = aai[iRoll][0];
+        for (j = 1; j < ac[iRoll]; j++) {
+            i = aai[iRoll][j];
+            if (cand.arScore[i] > cand.arScore[iBest] ||
+                (cand.arScore[i] == cand.arScore[iBest] && cand.arScore2[i] > cand.arScore2[iBest]))
+                iBest = i;
+        }
+
+        PositionFromKey(aanBoardOut[iRoll], &cand.akey[iBest]);
+    }
+
+    return 0;
 }
 
 static int
@@ -5379,10 +5553,15 @@ EvaluatePositionFull(NNState * nnStates, const TanBoard anBoard, float arOutput[
         float rTemp;
         int n0, n1;
 
+        TanBoard aanBoardBest[NUM_ROLLS];
+        int iRoll = 0;
         int const usePrune = pec->fUsePrune && pec->rNoise == 0.0f && pci->bgv == VARIATION_STANDARD;
 
         for (i = 0; i < NUM_OUTPUTS; i++)
             arOutput[i] = 0.0f;
+
+        if (usePrune && FindBestMovesInEval(anBoard, aanBoardBest, pci, pec))
+            return -1;
 
         /* loop over rolls */
 
@@ -5390,20 +5569,18 @@ EvaluatePositionFull(NNState * nnStates, const TanBoard anBoard, float arOutput[
             for (n1 = 1; n1 <= n0; n1++) {
                 float w = (n0 == n1) ? 1.0f : 2.0f;
 
-                for (i = 0; i < 25; i++) {
-                    anBoardNew[0][i] = anBoard[0][i];
-                    anBoardNew[1][i] = anBoard[1][i];
-                }
-
                 if (MT_SafeGet(&fInterrupt)) {
                     errno = EINTR;
                     return -1;
                 }
 
-                if (usePrune) {
-                    FindBestMoveInEval(nnStates, n0, n1, anBoard, anBoardNew, pci, pec);
-                } else {
-
+                if (usePrune)
+                    memcpy(anBoardNew, aanBoardBest[iRoll++], sizeof(TanBoard));
+                else {
+                    for (i = 0; i < 25; i++) {
+                        anBoardNew[0][i] = anBoard[0][i];
+                        anBoardNew[1][i] = anBoard[1][i];
+                    }
                     FindBestMovePlied(NULL, n0, n1, anBoardNew, pci, pec, 0, defaultFilters);
                 }
 
@@ -5548,14 +5725,9 @@ PrefetchMove(const move * pm, const cubeinfo * pci, const evalcontext * pec)
 {
     evalcache ec;
     cubeinfo ci;
-    unsigned int i;
 
     /* the position after the move, seen from the other side */
-    for (i = 0; i < 3; i++) {
-        ec.key.data[i] = pm->key.data[i + 3];
-        ec.key.data[i + 3] = pm->key.data[i];
-    }
-    ec.key.data[6] = (pm->key.data[6] >> 4) | ((pm->key.data[6] & 0x0f) << 4);
+    SwapKey(&pm->key, &ec.key);
 
     ci = *pci;
     ci.fMove = !ci.fMove;
@@ -5612,45 +5784,6 @@ ScoreMoves(movelist * pml, const cubeinfo * pci, const evalcontext * pec, int nP
 
         nnStates[0].state = nnStates[1].state = nnStates[2].state = NNSTATE_NONE;
     }
-
-    return r;
-}
-
-static int
-ScoreMovesPruned(movelist * pml, const cubeinfo * pci, const evalcontext * pec, unsigned int *bmovesi,
-                 unsigned int prune_moves)
-{
-    unsigned int j;
-    int r = 0;                  /* return value */
-    NNState *nnStates = MT_Get_nnState();
-
-    pml->rBestScore = -99999.9f;
-
-    /* start incremental evaluations */
-    nnStates[0].state = nnStates[1].state = nnStates[2].state = NNSTATE_INCREMENTAL;
-
-    if (cCache)
-        for (j = 0; j < prune_moves; j++)
-            PrefetchMove(&pml->amMoves[bmovesi[j]], pci, pec);
-
-    for (j = 0; j < prune_moves; j++) {
-
-        unsigned int i = bmovesi[j];
-
-        if (ScoreMove(nnStates, pml->amMoves + i, pci, pec, 0) < 0) {
-            r = -1;
-            break;
-        }
-
-        if ((pml->amMoves[i].rScore > pml->rBestScore) || ((pml->amMoves[i].rScore == pml->rBestScore)
-                                                           && (pml->amMoves[i].rScore2 >
-                                                               pml->amMoves[pml->iMoveBest].rScore2))) {
-            pml->iMoveBest = i;
-            pml->rBestScore = pml->amMoves[i].rScore;
-        }
-    }
-
-    nnStates[0].state = nnStates[1].state = nnStates[2].state = NNSTATE_NONE;
 
     return r;
 }
@@ -6023,6 +6156,8 @@ EvaluatePositionCubeful4(NNState * nnStates, const TanBoard anBoard,
         int n0, n1;
         float r;
 
+        TanBoard aanBoardBest[NUM_ROLLS];
+        int iRoll = 0;
         int const usePrune = pec->fUsePrune && pec->rNoise == 0.0f && pciMove->bgv == VARIATION_STANDARD;
 
         for (i = 0; i < NUM_OUTPUTS; i++)
@@ -6035,26 +6170,27 @@ EvaluatePositionCubeful4(NNState * nnStates, const TanBoard anBoard,
 
         MakeCubePos(aciCubePos, cci, fTop, aci, TRUE);
 
+        if (usePrune && FindBestMovesInEval(anBoard, aanBoardBest, pciMove, pec))
+            return -1;
+
         /* loop over rolls */
 
         for (n0 = 1; n0 <= 6; n0++) {
             for (n1 = 1; n1 <= n0; n1++) {
                 float w = (n0 == n1) ? 1.0f : 2.0f;
 
-                for (i = 0; i < 25; i++) {
-                    anBoardNew[0][i] = anBoard[0][i];
-                    anBoardNew[1][i] = anBoard[1][i];
-                }
-
                 if (MT_SafeGet(&fInterrupt)) {
                     errno = EINTR;
                     return -1;
                 }
 
-                if (usePrune) {
-                    FindBestMoveInEval(nnStates, n0, n1, anBoard, anBoardNew, pciMove, pec);
-                } else {
-
+                if (usePrune)
+                    memcpy(anBoardNew, aanBoardBest[iRoll++], sizeof(TanBoard));
+                else {
+                    for (i = 0; i < 25; i++) {
+                        anBoardNew[0][i] = anBoard[0][i];
+                        anBoardNew[1][i] = anBoard[1][i];
+                    }
                     FindBestMovePlied(NULL, n0, n1, anBoardNew, pciMove, pec, 0, defaultFilters);
                 }
 
