@@ -221,9 +221,6 @@ f_GeneralEvaluationE GeneralEvaluationE = GeneralEvaluationENoLocking;
 #define FindBestMoveInEval FindBestMoveInEvalNoLocking
 #define GeneralEvaluationEPliedCubeful GeneralEvaluationEPliedCubefulNoLocking
 #define EvaluatePositionCubeful4 EvaluatePositionCubeful4NoLocking
-#define CacheAdd CacheAddNoLocking
-#define CacheLookup CacheLookupNoLocking
-#define CacheLookupHashed CacheLookupHashedNoLocking
 
 static int EvaluatePositionCache(NNState * nnStates, const TanBoard anBoard, float arOutput[],
                                  cubeinfo * pci, const evalcontext * pecx, int nPlies, positionclass pc);
@@ -5420,9 +5417,6 @@ DoubleType(const int fDoubled, const int fMove, const int fTurn)
 #define FindBestMoveInEval FindBestMoveInEvalWithLocking
 #define GeneralEvaluationEPliedCubeful GeneralEvaluationEPliedCubefulWithLocking
 #define EvaluatePositionCubeful4 EvaluatePositionCubeful4WithLocking
-#define CacheAdd CacheAddWithLocking
-#define CacheLookup CacheLookupWithLocking
-#define CacheLookupHashed CacheLookupHashedWithLocking
 
 static int EvaluatePositionCache(NNState * nnStates, const TanBoard anBoard, float arOutput[],
                                  cubeinfo * const pci, const evalcontext * pecx, int nPlies, positionclass pc);
@@ -5467,7 +5461,7 @@ FindBestMoveInEval(NNState * nnStates, int const nDice0, int const nDice1, const
     positionclass evalClass = CLASS_OVER;
     unsigned int bmovesi[MAX_PRUNE_MOVES];
     unsigned int prune_moves;
-    uint32_t al[PREFETCH_MOVES];
+    cacheHash ah[PREFETCH_MOVES];
 
     GenerateMoves(&ml, anBoardIn, nDice0, nDice1, FALSE);
 
@@ -5499,7 +5493,6 @@ FindBestMoveInEval(NNState * nnStates, int const nDice0, int const nDice1, const
         positionclass pc;
         SSE_ALIGN(float arOutput[NUM_OUTPUTS]);
         evalcache ec;
-        uint32_t l;
         move *const pm = &ml.amMoves[i];
 
         ec.nEvalContext = 0;
@@ -5509,8 +5502,8 @@ FindBestMoveInEval(NNState * nnStates, int const nDice0, int const nDice1, const
 
             for (j = 0; j < PREFETCH_MOVES && i + j < ml.cMoves; j++) {
                 CopyKey(ml.amMoves[i + j].key, ec.key);
-                al[j] = GetHashKey(cpEval.hashMask, &ec);
-                CachePrefetch(&cpEval, al[j]);
+                ah[j] = CacheGetHash(&ec);
+                CachePrefetch(&cpEval, ah[j]);
             }
         }
 
@@ -5524,8 +5517,7 @@ FindBestMoveInEval(NNState * nnStates, int const nDice0, int const nDice1, const
         } else if (pc != evalClass)
             break;
 
-        CopyKey(pm->key, ec.key);
-        if ((l = CacheLookupHashed(&cpEval, &ec, al[i % PREFETCH_MOVES], arOutput, NULL)) != CACHEHIT) {
+        if (!CacheLookup(&cpEval, ah[i % PREFETCH_MOVES], arOutput, NULL)) {
             SSE_ALIGN(float arInput[NUM_PRUNING_INPUTS]);
 
             baseInputs((ConstTanBoard) anBoardOut, arInput);
@@ -5549,7 +5541,7 @@ FindBestMoveInEval(NNState * nnStates, int const nDice0, int const nDice1, const
             }
             memcpy(ec.ar, arOutput, sizeof(float) * NUM_OUTPUTS);
             ec.ar[5] = 0.f;
-            CacheAdd(&cpEval, &ec, l);
+            CacheAdd(&cpEval, &ec, ah[i % PREFETCH_MOVES]);
         }
         pm->rScore = UtilityME(arOutput, pci);
         if (i < prune_moves) {
@@ -5685,7 +5677,7 @@ EvaluatePositionCache(NNState * nnStates, const TanBoard anBoard, float arOutput
                       cubeinfo * const pci, const evalcontext * pecx, int nPlies, positionclass pc)
 {
     evalcache ec;
-    uint32_t l;
+    cacheHash h;
     /* This should be a part of the code that is called in all
      * time-consuming operations at a relatively steady rate, so is a
      * good choice for a callback function. */
@@ -5696,7 +5688,8 @@ EvaluatePositionCache(NNState * nnStates, const TanBoard anBoard, float arOutput
     PositionKey(anBoard, &ec.key);
 
     ec.nEvalContext = EvalKey(pecx, nPlies, pci, FALSE);
-    if ((l = CacheLookup(&cEval, &ec, arOutput, NULL)) == CACHEHIT) {
+    h = CacheGetHash(&ec);
+    if (CacheLookup(&cEval, h, arOutput, NULL)) {
         return 0;
     }
 
@@ -5705,7 +5698,7 @@ EvaluatePositionCache(NNState * nnStates, const TanBoard anBoard, float arOutput
 
     memcpy(ec.ar, arOutput, sizeof(float) * NUM_OUTPUTS);
     ec.ar[5] = 0.f;
-    CacheAdd(&cEval, &ec, l);
+    CacheAdd(&cEval, &ec, h);
     return 0;
 }
 
@@ -5779,13 +5772,13 @@ PrefetchMove(const move * pm, const cubeinfo * pci, const evalcontext * pec)
 
     if (pec->fCubeful) {
         ec.nEvalContext = EvalKey(pec, 0, &ci, TRUE);
-        CachePrefetch(&cEval, GetHashKey(cEval.hashMask, &ec));
+        CachePrefetch(&cEval, CacheGetHash(&ec));
         /* the static evaluation it is made from */
         ec.nEvalContext = EvalKey(&ecBasic, 0, &ci, FALSE);
     } else
         ec.nEvalContext = EvalKey(pec, 0, &ci, FALSE);
 
-    CachePrefetch(&cEval, GetHashKey(cEval.hashMask, &ec));
+    CachePrefetch(&cEval, CacheGetHash(&ec));
 }
 
 static int
@@ -6561,7 +6554,7 @@ EvaluatePositionCubeful3(NNState * nnStates, const TanBoard anBoard,
 
         ec.nEvalContext = EvalKey(pec, nPlies, &aciCubePos[ici], TRUE);
 
-        if (CacheLookup(&cEval, &ec, arOutput, arCubeful + ici) != CACHEHIT) {
+        if (!CacheLookup(&cEval, CacheGetHash(&ec), arOutput, arCubeful + ici)) {
             fAll = FALSE;
         }
     }
@@ -6587,7 +6580,7 @@ EvaluatePositionCubeful3(NNState * nnStates, const TanBoard anBoard,
                 ec.ar[5] = arCubeful[ici];      /* Cubeful equity stored in slot 5 */
                 ec.nEvalContext = EvalKey(pec, nPlies, &aciCubePos[ici], TRUE);
 
-                CacheAdd(&cEval, &ec, GetHashKey(cEval.hashMask, &ec));
+                CacheAdd(&cEval, &ec, CacheGetHash(&ec));
 
             }
         }

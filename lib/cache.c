@@ -25,57 +25,66 @@
 #include "cache.h"
 #include "positionid.h"
 
-#if defined(USE_MULTITHREAD)
+#if defined(USE_MULTITHREAD) && CACHE_STATS
 #include "multithread.h"
-
-#if defined(__GNUC__) && ( \
-    (( __GNUC__ * 100 + __GNUC_MINOR__ >= 401 ) \
-      && (defined (__i486) || defined (__x86_64))) \
-  || (( __GNUC__ * 100 + __GNUC_MINOR__ >= 404 ) \
-      && defined (__i386))			 \
-  )
-
-static inline void
-cache_lock(evalCache * pc, uint32_t k)
-{
-    while (__sync_lock_test_and_set(&(pc->entries[k].lock), 1))
-        while (__sync_fetch_and_add(&pc->entries[k].lock, 0))
-            __asm__ __volatile__ ("pause":::"memory");
-}
-
-static inline void
-cache_unlock(evalCache * pc, uint32_t k)
-{
-    __sync_lock_release(&(pc->entries[k].lock));
-}
-
-#else	/* not x86 or older gcc: no suitable intrinsics */
-
-static inline void
-WaitForLock(volatile int *lock)
-{
-    do {
-        MT_SafeDec(lock);
-    } while (MT_SafeIncCheck(lock));
-}
-
-static inline void
-cache_lock(evalCache * pc, uint32_t k)
-{
-    if (MT_SafeIncCheck(&(pc->entries[k].lock)))
-        WaitForLock(&(pc->entries[k].lock));
-}
-
-static inline void
-cache_unlock(evalCache * pc, uint32_t k)
-{
-    MT_SafeDec(&(pc->entries[k].lock));
-}
-
+#define STATS_INC(x) MT_SafeInc(x)
+#else
+#define STATS_INC(x) ++*(x)
 #endif
 
-#endif                          /* USE_MULTITHREAD */
+/* Threads read and write the entries without any lock. It does not matter
+ * which one comes first, but each word has to be read or written once. */
 
+#if defined(__GNUC__) && defined(__ATOMIC_RELAXED) && (defined(__LP64__) || defined(_WIN64))
+#define LOAD(p) __atomic_load_n(p, __ATOMIC_RELAXED)
+#define STORE(p, x) __atomic_store_n(p, x, __ATOMIC_RELAXED)
+#else
+#define LOAD(p) (*(const volatile uint64_t *) (p))
+#define STORE(p, x) (*(volatile uint64_t *) (p) = (x))
+#endif
+
+#define ROTL64(x, n) (((x) << (n)) | ((x) >> (64 - (n))))
+
+/* The rotations are for words exchanged with one another to be noticed */
+
+static inline uint64_t
+Combine(const uint64_t anData[3])
+{
+    return anData[0] ^ ROTL64(anData[1], 21) ^ ROTL64(anData[2], 42);
+}
+
+/* Returns whether *p is the evaluation wanted. anData is what was read, to be
+ * used rather than *p, which other threads may change. */
+
+static inline int
+ReadEntry(const cacheEntry * p, const uint64_t nCheck, uint64_t anData[3])
+{
+    const uint64_t n = LOAD(&p->nCheck);
+
+    anData[0] = LOAD(&p->anData[0]);
+    anData[1] = LOAD(&p->anData[1]);
+    anData[2] = LOAD(&p->anData[2]);
+
+    return (n ^ Combine(anData)) == nCheck;
+}
+
+static inline void
+WriteEntry(cacheEntry * p, const uint64_t nCheck, const uint64_t anData[3])
+{
+    STORE(&p->nCheck, nCheck ^ Combine(anData));
+    STORE(&p->anData[0], anData[0]);
+    STORE(&p->anData[1], anData[1]);
+    STORE(&p->anData[2], anData[2]);
+}
+
+static inline void
+CopyEntry(cacheEntry * pTo, const cacheEntry * pFrom)
+{
+    STORE(&pTo->nCheck, LOAD(&pFrom->nCheck));
+    STORE(&pTo->anData[0], LOAD(&pFrom->anData[0]));
+    STORE(&pTo->anData[1], LOAD(&pFrom->anData[1]));
+    STORE(&pTo->anData[2], LOAD(&pFrom->anData[2]));
+}
 
 static int
 CacheGetSize(unsigned int s)
@@ -124,6 +133,7 @@ CacheCreate(evalCache * pc, unsigned int s)
     if (pc->size == 0) {
         pc->hashMask = 0;
         pc->entries = NULL;
+        pc->p = NULL;
         return 0;
     }
 
@@ -135,179 +145,136 @@ CacheCreate(evalCache * pc, unsigned int s)
      */
 #if (SIZE_MAX / 64 < UINT_MAX)
     /* Ensure the allocation size fits in size_t */
-    if ((size_t) (pc->size / 2) > SIZE_MAX / sizeof(*pc->entries))
+    if ((size_t) (pc->size / 2) >= SIZE_MAX / sizeof(*pc->entries))
         return -1;
 #endif
 
-    pc->entries = (cacheNode *) malloc((pc->size / 2) * sizeof(*pc->entries));
-    if (pc->entries == NULL)
+    /* one more than needed, to align them */
+    pc->p = malloc(((size_t) (pc->size / 2) + 1) * sizeof(*pc->entries));
+    if (pc->p == NULL)
         return -1;
+
+    pc->entries = (cacheNode *) (((uintptr_t) pc->p + sizeof(*pc->entries) - 1) & ~(uintptr_t) (sizeof(*pc->entries) - 1));
 
     CacheFlush(pc);
     return 0;
 }
 
-/* MurmurHash3  https://code.google.com/p/smhasher/wiki/MurmurHash */
+/* MurmurHash3 (the 128 bits version for 64 bits processors)
+ * https://code.google.com/p/smhasher/wiki/MurmurHash */
 
-extern uint32_t
-GetHashKey(uint32_t hashMask, const cacheNodeDetail * restrict e)
+static inline uint64_t
+FinalMix(uint64_t n)
 {
-    uint32_t hash = (uint32_t) e->nEvalContext;
+    n ^= n >> 33;
+    n *= 0xff51afd7ed558ccdu;
+    n ^= n >> 33;
+    n *= 0xc4ceb9fe1a85ec53u;
+    n ^= n >> 33;
+
+    return n;
+}
+
+extern cacheHash
+CacheGetHash(const cacheNodeDetail * restrict e)
+{
+    const uint64_t c1 = 0x87c37b91114253d5u;
+    const uint64_t c2 = 0x4cf5ad432745937fu;
+    const unsigned int *const an = e->key.data;
+    const uint64_t k[4] = {
+        an[0] | (uint64_t) an[1] << 32, an[2] | (uint64_t) an[3] << 32,
+        an[4] | (uint64_t) an[5] << 32, an[6] | (uint64_t) (unsigned int) e->nEvalContext << 32
+    };
+    uint64_t h1 = 0, h2 = 0;
+    cacheHash h;
     int i;
 
-    hash *= 0xcc9e2d51;
-    hash = (hash << 15) | (hash >> (32 - 15));
-    hash *= 0x1b873593;
+    for (i = 0; i < 4; i += 2) {
+        uint64_t k1 = k[i] * c1;
+        uint64_t k2 = k[i + 1] * c2;
 
-    hash = (hash << 13) | (hash >> (32 - 13));
-    hash = hash * 5 + 0xe6546b64;
-
-    for (i = 0; i < 7; i++) {
-        uint32_t k = e->key.data[i];
-
-        k *= 0xcc9e2d51;
-        k = (k << 15) | (k >> (32 - 15));
-        k *= 0x1b873593;
-
-        hash ^= k;
-        hash = (hash << 13) | (hash >> (32 - 13));
-        hash = hash * 5 + 0xe6546b64;
+        h1 ^= ROTL64(k1, 31) * c2;
+        h1 = (ROTL64(h1, 27) + h2) * 5 + 0x52dce729;
+        h2 ^= ROTL64(k2, 33) * c1;
+        h2 = (ROTL64(h2, 31) + h1) * 5 + 0x38495ab5;
     }
 
-    /* Real MurmurHash3 has a "hash ^= len" here,
-     * but for us len is constant. Skip it */
+    h1 ^= sizeof(k);
+    h2 ^= sizeof(k);
+    h1 += h2;
+    h2 += h1;
+    h1 = FinalMix(h1);
+    h2 = FinalMix(h2);
+    h1 += h2;
+    h2 += h1;
 
-    hash ^= hash >> 16;
-    hash *= 0x85ebca6b;
-    hash ^= hash >> 13;
-    hash *= 0xc2b2ae35;
-    hash ^= hash >> 16;
+    /* 0 is for empty entries */
+    h.nCheck = h1 ? h1 : 1;
+    h.nNode = h2;
 
-    return (hash & hashMask);
+    return h;
 }
 
-
-uint32_t
-CacheLookupHashedWithLocking(evalCache * restrict pc, const cacheNodeDetail * restrict e, uint32_t l,
-                             float * restrict arOut, float * restrict arCubeful)
+int
+CacheLookup(evalCache * restrict pc, const cacheHash h, float *restrict arOut, float *restrict arCubeful)
 {
-#if CACHE_STATS
-#if defined(USE_MULTITHREAD)
-    MT_SafeInc(&pc->cLookup);
-#else
-    ++pc->cLookup;
-#endif
-#endif
-
-#if defined(USE_MULTITHREAD)
-    cache_lock(pc, l);
-#endif
-
-    if (!EqualKeys(pc->entries[l].nd_primary.key, e->key) || pc->entries[l].nd_primary.nEvalContext != e->nEvalContext) {       /* Not in primary slot */
-        if (!EqualKeys(pc->entries[l].nd_secondary.key, e->key) || pc->entries[l].nd_secondary.nEvalContext != e->nEvalContext) {       /* Cache miss */
-#if defined(USE_MULTITHREAD)
-            cache_unlock(pc, l);
-#endif
-            return l;
-        } else {                /* Found in second slot, promote "hot" entry */
-            cacheNodeDetail tmp = pc->entries[l].nd_primary;
-
-            pc->entries[l].nd_primary = pc->entries[l].nd_secondary;
-            pc->entries[l].nd_secondary = tmp;
-        }
-    }
-    /* Cache hit */
-    memcpy(arOut, pc->entries[l].nd_primary.ar, sizeof(float) * 5 /*NUM_OUTPUTS */ );
-    if (arCubeful)
-        *arCubeful = pc->entries[l].nd_primary.ar[5];   /* Cubeful equity stored in slot 5 */
-
-#if defined(USE_MULTITHREAD)
-    cache_unlock(pc, l);
-#endif
+    cacheNode *const pn = &pc->entries[h.nNode & pc->hashMask];
+    uint64_t anData[3];
+    float ar[6];
 
 #if CACHE_STATS
-#if defined(USE_MULTITHREAD)
-    MT_SafeInc(&pc->cHit);
-#else
-    ++pc->cHit;
-#endif
+    STATS_INC(&pc->cLookup);
 #endif
 
-    return CACHEHIT;
-}
+    if (!ReadEntry(&pn->primary, h.nCheck, anData)) {
+        if (!ReadEntry(&pn->secondary, h.nCheck, anData))
+            return 0;           /* Cache miss */
 
-uint32_t
-CacheLookupHashedNoLocking(evalCache * restrict pc, const cacheNodeDetail * restrict e, uint32_t l,
-                           float * restrict arOut, float * restrict arCubeful)
-{
-#if CACHE_STATS
-    ++pc->cLookup;
-#endif
-    if (!EqualKeys(pc->entries[l].nd_primary.key, e->key) || pc->entries[l].nd_primary.nEvalContext != e->nEvalContext) {       /* Not in primary slot */
-        if (!EqualKeys(pc->entries[l].nd_secondary.key, e->key) || pc->entries[l].nd_secondary.nEvalContext != e->nEvalContext) {       /* Cache miss */
-            return l;
-        } else {                /* Found in second slot, promote "hot" entry */
-            cacheNodeDetail tmp = pc->entries[l].nd_primary;
-
-            pc->entries[l].nd_primary = pc->entries[l].nd_secondary;
-            pc->entries[l].nd_secondary = tmp;
-        }
+        /* Found in second slot, promote "hot" entry */
+        CopyEntry(&pn->secondary, &pn->primary);
+        WriteEntry(&pn->primary, h.nCheck, anData);
     }
 
     /* Cache hit */
-    memcpy(arOut, pc->entries[l].nd_primary.ar, sizeof(float) * 5 /*NUM_OUTPUTS */ );
+    memcpy(ar, anData, sizeof(ar));
+    memcpy(arOut, ar, sizeof(float) * 5 /*NUM_OUTPUTS */ );
     if (arCubeful)
-        *arCubeful = pc->entries[l].nd_primary.ar[5];   /* Cubeful equity stored in slot 5 */
+        *arCubeful = ar[5];     /* Cubeful equity stored in slot 5 */
 
 #if CACHE_STATS
-    ++pc->cHit;
+    STATS_INC(&pc->cHit);
 #endif
 
-    return CACHEHIT;
+    return 1;
 }
 
 void
-CacheAddWithLocking(evalCache * restrict pc, const cacheNodeDetail * restrict e, uint32_t l)
+CacheAdd(evalCache * restrict pc, const cacheNodeDetail * restrict e, const cacheHash h)
 {
-#if defined(USE_MULTITHREAD)
-    cache_lock(pc, l);
-#endif
+    cacheNode *const pn = &pc->entries[h.nNode & pc->hashMask];
+    uint64_t anData[3];
 
-    pc->entries[l].nd_secondary = pc->entries[l].nd_primary;
-    pc->entries[l].nd_primary = *e;
+    memcpy(anData, e->ar, sizeof(anData));
 
-#if defined(USE_MULTITHREAD)
-    cache_unlock(pc, l);
-#endif
+    CopyEntry(&pn->secondary, &pn->primary);
+    WriteEntry(&pn->primary, h.nCheck, anData);
 
 #if CACHE_STATS
-#if defined(USE_MULTITHREAD)
-    MT_SafeInc(&pc->nAdds);
-#else
-    ++pc->nAdds;
-#endif
+    STATS_INC(&pc->nAdds);
 #endif
 }
-
-/* CacheAddNoLocking() is inlined and in cache.h */
 
 void
 CacheDestroy(const evalCache * pc)
 {
-    free(pc->entries);
+    free(pc->p);
 }
 
 void
 CacheFlush(const evalCache * pc)
 {
-    unsigned int k;
-    for (k = 0; k < pc->size / 2; ++k) {
-        pc->entries[k].nd_primary.key.data[0] = (unsigned int) -1;
-        pc->entries[k].nd_secondary.key.data[0] = (unsigned int) -1;
-#if defined(USE_MULTITHREAD)
-        pc->entries[k].lock = 0;
-#endif
-    }
+    if (pc->entries)
+        memset(pc->entries, 0, (pc->size / 2) * sizeof(*pc->entries));
 }
 
 int

@@ -25,6 +25,7 @@
 #include <stdint.h>
 #else
 typedef unsigned int uint32_t;
+typedef unsigned long long uint64_t;
 #endif
 
 #include "gnubg-types.h"
@@ -32,25 +33,42 @@ typedef unsigned int uint32_t;
 /* Set to calculate simple cache stats */
 #define CACHE_STATS 0
 
+/* What the cache is asked for and given */
 typedef struct {
     positionkey key;	/* size = 28 */
     int nEvalContext;
     float ar[6];
 } cacheNodeDetail;
 
+/* What it keeps of it: the evaluation itself, and 64 bits out of a 128 bits
+ * hash of the key and context instead of these. Other bits of the hash
+ * choose the node, so that a wrong match has a probability around 1e-19.
+ *
+ * nCheck is these 64 bits combined with the data. If several threads write to
+ * an entry, or one reads it while another writes to it, and it ends up with
+ * parts of different evaluations, it won't match anything. No lock is needed. */
 typedef struct {
-    cacheNodeDetail nd_primary;
-    cacheNodeDetail nd_secondary;
-#if defined(USE_MULTITHREAD)
-    int lock;
-#endif
+    uint64_t nCheck;
+    uint64_t anData[3];
+} cacheEntry;
+
+/* 64 bytes and aligned as such: a single access to the memory */
+typedef struct {
+    cacheEntry primary;
+    cacheEntry secondary;
 } cacheNode;
+
+typedef struct {
+    uint64_t nCheck;
+    uint64_t nNode;
+} cacheHash;
 
 /* name used in eval.c */
 typedef cacheNodeDetail evalcache;
 
 typedef struct {
-    cacheNode *entries;
+    cacheNode *entries;         /* aligned, in the memory allocated at p */
+    void *p;
 
     unsigned int size;
     uint32_t hashMask;
@@ -66,61 +84,30 @@ typedef struct {
 int CacheCreate(evalCache * pc, unsigned int size);
 int CacheResize(evalCache * pc, unsigned int cNew);
 
-#define CACHEHIT ((uint32_t)-1)
-
+/* The hash of the key and context of *e */
 #if defined(HAVE_FUNC_ATTRIBUTE_PURE)
-uint32_t GetHashKey(uint32_t hashMask, const cacheNodeDetail * e) __attribute((pure));
+cacheHash CacheGetHash(const cacheNodeDetail * e) __attribute((pure));
 #else
-uint32_t GetHashKey(uint32_t hashMask, const cacheNodeDetail * e);
+cacheHash CacheGetHash(const cacheNodeDetail * e);
 #endif
 
-/* Look for *e at l, its GetHashKey().
- * Returns a value which is passed to CacheAdd (if a miss) */
-uint32_t CacheLookupHashedWithLocking(evalCache * pc, const cacheNodeDetail * e, uint32_t l, float *arOut,
-                                      float *arCubeful);
-uint32_t CacheLookupHashedNoLocking(evalCache * pc, const cacheNodeDetail * e, uint32_t l, float *arOut,
-                                    float *arCubeful);
+/* Look for the evaluation whose hash is h. Returns whether it is found. */
+int CacheLookup(evalCache * pc, cacheHash h, float *arOut, float *arCubeful);
 
-static inline uint32_t
-CacheLookupWithLocking(evalCache * pc, const cacheNodeDetail * e, float *arOut, float *arCubeful)
-{
-    return CacheLookupHashedWithLocking(pc, e, GetHashKey(pc->hashMask, e), arOut, arCubeful);
-}
-
-static inline uint32_t
-CacheLookupNoLocking(evalCache * pc, const cacheNodeDetail * e, float *arOut, float *arCubeful)
-{
-    return CacheLookupHashedNoLocking(pc, e, GetHashKey(pc->hashMask, e), arOut, arCubeful);
-}
+/* Add the evaluation e->ar, whose hash is h */
+void CacheAdd(evalCache * pc, const cacheNodeDetail * e, cacheHash h);
 
 /* The cache is much larger than the processor's, so that most lookups have to
  * wait for the main memory. When several of them are known in advance, start
  * them all with this and the waits will overlap. */
 static inline void
-CachePrefetch(const evalCache * pc, uint32_t l)
+CachePrefetch(const evalCache * pc, cacheHash h)
 {
 #if defined(__GNUC__)
-    const char *p = (const char *) &pc->entries[l];
-
-    /* the entries are not aligned to the 64 bytes that are fetched at a time */
-    __builtin_prefetch(p, 1);
-    __builtin_prefetch(p + 64, 1);
-    __builtin_prefetch(p + sizeof(cacheNode) - 1, 1);
+    __builtin_prefetch(&pc->entries[h.nNode & pc->hashMask], 1);
 #else
     (void) pc;
-    (void) l;
-#endif
-}
-
-void CacheAddWithLocking(evalCache * pc, const cacheNodeDetail * e, uint32_t l);
-
-static inline void
-CacheAddNoLocking(evalCache * pc, const cacheNodeDetail * e, const uint32_t l)
-{
-    pc->entries[l].nd_secondary = pc->entries[l].nd_primary;
-    pc->entries[l].nd_primary = *e;
-#if CACHE_STATS
-    ++pc->nAdds;
+    (void) h;
 #endif
 }
 
