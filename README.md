@@ -16,7 +16,7 @@ and under the direction of Paul Hankin. The retrained nets were also made with
 training code written by it.** The results below are its own measurements.
 Nobody else has reviewed this work yet: judge it accordingly.
 
-Everything else is the work of the GNU Backgammon authors, see `AUTHORS`.
+Everything else is the work of the GNU Backgammon authors, see [`AUTHORS`](non-src/AUTHORS).
 
 ## What is different from gnubg
 
