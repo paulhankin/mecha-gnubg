@@ -66,7 +66,17 @@ extern int NeuralNetEvaluateSSE(const neuralnet * pnn, float arInput[], float ar
 extern int NeuralNetEvaluateBoardSSE(const neuralnet * pnn, const unsigned int anBoard[2][25],
                                      const unsigned int aOccupied[2], float arOutput[]);
 /* The sums of the hidden nodes for each number of chequers on each point */
+#if defined(USE_AVX512)
+#include <immintrin.h>
+#include <stdint.h>
+#define NN_POINTS 64            /* 32 for each side: some of them are always empty */
+extern __m512 NeuralNetPointSums512(const float arPointSums[], const float arFrom[], const unsigned char auchOld[64],
+                                    const unsigned char auchNew[64], uint64_t m);
+extern void NeuralNetPad512(neuralnet * pnn);
+extern void NeuralNetEvaluateSums512(const neuralnet * pnn, __m512 aSum[16], const unsigned int c, __m512 aOutput[5]);
+#else
 #define NN_POINTS 57            /* 25 for each side, and up to a last one that is always empty */
+#endif
 extern float *NeuralNetPointSums(const neuralnet * pnn);
 extern void NeuralNetEvaluatePoints(const neuralnet * pnn, const float arPointSums[], const float arFrom[],
                                     const unsigned int anKey0[7], const unsigned int anKey1[7], float arOutput[]);

@@ -447,7 +447,7 @@ dnl
 
 AX_EXT()
 AC_MSG_CHECKING([for SIMD CPU instructions])
-AC_ARG_ENABLE( simd, [  --enable-simd=TYPE      enable SIMD usage for newer cpus (TYPE=yes,fma,avx,sse2,neon,no)], simdcpu=$enableval, simdcpu="undef")
+AC_ARG_ENABLE( simd, [  --enable-simd=TYPE      enable SIMD usage for newer cpus (TYPE=yes,avx512,fma,avx,sse2,neon,no)], simdcpu=$enableval, simdcpu="undef")
 if test "x$simdcpu" = "xundef" || test "x$simdcpu" = "xyes"; then
     if test "x$ax_cv_have_fma_ext" = "xyes"; then
         simdcpu="fma"
@@ -467,7 +467,10 @@ fi
 
 if test "x$simdcpu" != "xno"; then
 	AC_DEFINE(USE_SIMD_INSTRUCTIONS,1,Define if you want to compile with SIMD support)
-	if test "x$simdcpu" = "xfma"; then
+	if test "x$simdcpu" = "xavx512"; then
+		AC_DEFINE(USE_AVX512, 1, Define if you want to compile with AVX-512 support)
+	fi
+	if test "x$simdcpu" = "xfma" || test "x$simdcpu" = "xavx512"; then
 		AC_DEFINE(USE_FMA3, 1, Define if you want to compile with FMA3 support)
 		AC_DEFINE(USE_AVX, 1, Define if you want to compile with AVX support)
 	fi
@@ -482,7 +485,9 @@ if test "x$simdcpu" != "xno"; then
 	fi
 	if test x"$GCC" = "xyes"; then
 		if test "x$SIMD_CFLAGS" = x; then
-			if test "x$simdcpu" = "xfma"; then
+			if test "x$simdcpu" = "xavx512"; then
+				SIMD_CFLAGS="-march=x86-64-v4 -mavx512vnni"
+			elif test "x$simdcpu" = "xfma"; then
 				SIMD_CFLAGS="-mfma -mavx"
 			elif test "x$simdcpu" = "xavx"; then
 				SIMD_CFLAGS="-mavx"
@@ -603,6 +608,10 @@ if test x"$CFLAGS" = "x-g -O2"; then
     CFLAGS=""
 fi
 
+if test "x$simdcpu" = "xavx512"; then
+    # not only for lib/: this is also used in eval.c
+    AM_CFLAGS="$AM_CFLAGS $SIMD_CFLAGS"
+fi
 AC_SUBST(AM_CFLAGS)
 AC_SUBST(NO_FAST_MATH_CFLAGS)
 

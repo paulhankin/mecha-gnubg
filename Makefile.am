@@ -85,6 +85,8 @@ gnubg_SOURCES = \
 	        eval.c \
 	        evallock.c \
 		eval.h \
+		eval512.h \
+		inputs512.h \
 		export.c \
 		export.h \
 		external.c \

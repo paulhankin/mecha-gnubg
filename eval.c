@@ -267,6 +267,20 @@ lsb32(unsigned int n)
 #endif
 }
 
+#if defined(USE_AVX512)
+#include "eval512.h"
+#endif
+
+/* All the moves that are compared are from the same position: most of the
+ * difference between them is where the player's own chequers are, in
+ * data[0..2]. The high bits are the best. */
+
+static inline unsigned int
+MoveHashBits(const positionkey * pkey)
+{
+    return pkey->data[0] * 0x9e3779b1u ^ pkey->data[1] * 0x85ebca77u ^ pkey->data[2] * 0xc2b2ae3du;
+}
+
 /* The key of a position with the sides swapped */
 
 static inline void
@@ -294,8 +308,13 @@ typedef struct {
 
 extern float *aarPruningSums[3];
 
+#if defined(USE_AVX512)
+extern void EvaluateFromBase(const position512 * pp, const positionkey * pkey, const positionclass pc, basepos * pBase,
+                             float arOutput[NUM_OUTPUTS]);
+#else
 extern void EvaluateFromBase(const TanBoard anBoard, const positionkey * pkey, const positionclass pc, basepos * pBase,
                              float arOutput[NUM_OUTPUTS]);
+#endif
 
 /* List the inputs about a point that change when it has n1 chequers instead of n0.
  * iInput is the number of the first of these. */
@@ -410,6 +429,10 @@ static int FindBestMovePlied(int anMove[8], int nDice0, int nDice1,
 
 static int anEscapes[0x1000];
 static int anEscapes1[0x1000];
+
+#if defined(USE_AVX512)
+static void ComputeTables512(void);
+#endif
 
 static int anEnterLoss[2][64];
 
@@ -828,7 +851,10 @@ EvalInitialise(char *szWeights, char *szWeightsBinary, int fNoBearoff, void (*pf
         }
 
         if (simderror) {
-#if defined(USE_AVX)
+#if defined(USE_AVX512)
+            outputerrf(_
+                       ("\nThis version of GNU Backgammon is compiled with AVX-512 support but this machine does not support all of the AVX-512 instructions that it needs\n"));
+#elif defined(USE_AVX)
             outputerrf(_
                        ("\nThis version of GNU Backgammon is compiled with AVX support but this machine does not support AVX\n"));
 #else
@@ -851,6 +877,9 @@ EvalInitialise(char *szWeights, char *szWeightsBinary, int fNoBearoff, void (*pf
         }
 
         ComputeTable();
+#if defined(USE_AVX512)
+    ComputeTables512();
+#endif
 
         rc.randrsl[0] = (ub4) time(NULL);
         for (i = 0; i < RANDSIZ; i++)
@@ -962,6 +991,10 @@ EvalInitialise(char *szWeights, char *szWeightsBinary, int fNoBearoff, void (*pf
     }
 
 #if defined(USE_SIMD_INSTRUCTIONS)
+#if defined(USE_AVX512)
+    /* so that this net can be used like the two others */
+    NeuralNetPad512(&nnpRace);
+#endif
     aarPruningSums[CLASS_RACE - CLASS_RACE] = NeuralNetPointSums(&nnpRace);
     aarPruningSums[CLASS_CRASHED - CLASS_RACE] = NeuralNetPointSums(&nnpCrashed);
     aarPruningSums[CLASS_CONTACT - CLASS_RACE] = NeuralNetPointSums(&nnpContact);
@@ -1499,11 +1532,21 @@ menOffNonCrashed(const unsigned int *anBoard, float *afInput)
 
 }
 
+#if defined(USE_AVX512)
+#include "inputs512.h"
+#endif
+
 /* Calculates contact neural net inputs from the board position. */
 
 static void
 ContactMoreInputs(const TanBoard anBoard, float b[])
 {
+#if defined(USE_AVX512)
+    position512 p;
+
+    BoardToPosition512(&p, anBoard);
+    MoreInputs512(&p, CLASS_CONTACT, b);
+#else
     pointmasks apm[2];
 
     GetPointMasks(anBoard[0], &apm[0]);
@@ -1515,6 +1558,7 @@ ContactMoreInputs(const TanBoard anBoard, float b[])
 
     menOffNonCrashed(anBoard[1], b + MORE_INPUTS + I_OFF1);
     CalculateHalfInputs(anBoard[0], anBoard[1], &apm[0], &apm[1], b + MORE_INPUTS);
+#endif
 }
 
 static void
@@ -1529,6 +1573,12 @@ CalculateContactInputs(const TanBoard anBoard, float arInput[])
 static void
 CrashedMoreInputs(const TanBoard anBoard, float b[])
 {
+#if defined(USE_AVX512)
+    position512 p;
+
+    BoardToPosition512(&p, anBoard);
+    MoreInputs512(&p, CLASS_CRASHED, b);
+#else
     pointmasks apm[2];
 
     GetPointMasks(anBoard[0], &apm[0]);
@@ -1539,6 +1589,7 @@ CrashedMoreInputs(const TanBoard anBoard, float b[])
 
     menOffAll(anBoard[0], b + MORE_INPUTS + I_OFF1);
     CalculateHalfInputs(anBoard[0], anBoard[1], &apm[0], &apm[1], b + MORE_INPUTS);
+#endif
 }
 
 static void
@@ -1597,6 +1648,12 @@ MaxTurns(int id)
 extern void
 SanityCheck(const TanBoard anBoard, float arOutput[])
 {
+#if defined(USE_AVX512)
+    position512 p;
+
+    BoardToPosition512(&p, anBoard);
+    SanityCheck512(&p, arOutput);
+#else
     int i, j, nciq, ac[2], anBack[2], anCross[2], anGammonCross[2], anMaxTurns[2], fContact;
 
     g_assert(arOutput[OUTPUT_WIN] >= 0.0f && arOutput[OUTPUT_WIN] <= 1.0f);
@@ -1708,13 +1765,121 @@ SanityCheck(const TanBoard anBoard, float arOutput[])
         }
     }
 
+#endif
 }
 
+
+#if defined(USE_AVX512)
+
+extern positionclass
+ClassifyRace512(const position512 * pp)
+{
+    const bearoffcontext *const apbc[4] = { pbc2, pbcTS, pbc1, pbcOS };
+    static const positionclass apc[4] = { CLASS_BEAROFF2, CLASS_BEAROFF_TS, CLASS_BEAROFF1, CLASS_BEAROFF_OS };
+    const unsigned int nTotal = (unsigned int) MAX(pp->anTotal[0], pp->anTotal[1]);
+    const unsigned int nBack = (unsigned int) MAX(pp->anBack[0], pp->anBack[1]);
+    unsigned int i;
+
+    if (unlikely(pp->anBack[0] < 0 || pp->anBack[1] < 0))
+        return CLASS_OVER;
+
+    /* the same as isBearoff() */
+    for (i = 0; i < 4; i++)
+        if (apbc[i] && nTotal <= apbc[i]->nChequers && nBack < apbc[i]->nPoints)
+            return apc[i];
+
+    return CLASS_RACE;
+}
+
+/* SanityCheck() when there is no contact */
+
+extern void
+SanityCheckRace512(const position512 * pp, float arOutput[NUM_OUTPUTS])
+{
+    const __m256i weights = _mm256_setr_epi8(1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 5,
+                                             0, 0, 0, 0, 0, 0, 0);
+    int anCross[2], anGammonCross[2], anMaxTurns[2];
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        const __m256i v = _mm256_maddubs_epi16(_mm256_load_si256((const __m256i *) (const void *) (pp->ab + 32 * i)), weights);
+        const __m256i w = _mm256_madd_epi16(v, _mm256_set1_epi16(1));
+
+        anCross[i] = _mm512_reduce_add_epi32(_mm512_zextsi256_si512(w));
+        anGammonCross[i] = 1 + anCross[i] - pp->anTotal[i];
+
+        if (pp->anBack[i] < 6 && pbc1) {
+            TanBoard anBoard;
+
+            Position512ToBoard(pp, anBoard);
+            anMaxTurns[i] = MaxTurns((int) PositionBearoff(anBoard[i], pbc1->nPoints, pbc1->nChequers));
+        } else
+            anMaxTurns[i] = anCross[i] * 2;
+    }
+
+    if (!anMaxTurns[1])
+        anMaxTurns[1] = 1;
+
+    if (anCross[0] > 4 * (anMaxTurns[1] - 1))
+        /* Certain win */
+        arOutput[OUTPUT_WIN] = 1.0f;
+
+    if (pp->anTotal[0] < 15)
+        /* Opponent has borne off; no gammons or backgammons possible */
+        arOutput[OUTPUT_WINGAMMON] = arOutput[OUTPUT_WINBACKGAMMON] = 0.0f;
+    else {
+        if (anCross[1] > 8 * anGammonCross[0])
+            /* Gammon impossible */
+            arOutput[OUTPUT_WINGAMMON] = 0.0f;
+        else if (anGammonCross[0] > 4 * (anMaxTurns[1] - 1))
+            /* Certain gammon */
+            arOutput[OUTPUT_WINGAMMON] = 1.0f;
+        if (pp->anBack[0] < 18)
+            /* Backgammon impossible */
+            arOutput[OUTPUT_WINBACKGAMMON] = 0.0f;
+    }
+
+    if (anCross[1] > 4 * anMaxTurns[0])
+        /* Certain loss */
+        arOutput[OUTPUT_WIN] = 0.0f;
+
+    if (pp->anTotal[1] < 15)
+        /* Player has borne off; no gammon or backgammon losses possible */
+        arOutput[OUTPUT_LOSEGAMMON] = arOutput[OUTPUT_LOSEBACKGAMMON] = 0.0f;
+    else {
+        if (anCross[0] > 8 * anGammonCross[1] - 4)
+            /* Gammon loss impossible */
+            arOutput[OUTPUT_LOSEGAMMON] = 0.0f;
+        else if (anGammonCross[1] > 4 * anMaxTurns[0])
+            /* Certain gammon loss */
+            arOutput[OUTPUT_LOSEGAMMON] = 1.0f;
+        if (pp->anBack[1] < 18)
+            /* Backgammon impossible */
+            arOutput[OUTPUT_LOSEBACKGAMMON] = 0.0f;
+    }
+
+    /* gammons must be less than wins, and backgammons than gammons */
+    arOutput[OUTPUT_WINGAMMON] = MIN(arOutput[OUTPUT_WINGAMMON], arOutput[OUTPUT_WIN]);
+    arOutput[OUTPUT_LOSEGAMMON] = MIN(arOutput[OUTPUT_LOSEGAMMON], 1.0f - arOutput[OUTPUT_WIN]);
+    arOutput[OUTPUT_WINBACKGAMMON] = MIN(arOutput[OUTPUT_WINBACKGAMMON], arOutput[OUTPUT_WINGAMMON]);
+    arOutput[OUTPUT_LOSEBACKGAMMON] = MIN(arOutput[OUTPUT_LOSEBACKGAMMON], arOutput[OUTPUT_LOSEGAMMON]);
+}
+
+#endif
 
 extern positionclass
 ClassifyPosition(const TanBoard anBoard, const bgvariation bgv)
 {
     int nOppBack, nBack;
+
+#if defined(USE_AVX512)
+    if (likely(bgv == VARIATION_STANDARD || bgv == VARIATION_NACKGAMMON)) {
+        position512 p;
+
+        BoardToPosition512(&p, anBoard);
+        return ClassifyPosition512(&p);
+    }
+#endif
 
     for (nOppBack = 24; nOppBack >= 0; --nOppBack) {
         if (anBoard[0][nOppBack]) {
@@ -2099,21 +2264,29 @@ EvalCrashed(const TanBoard anBoard, float arOutput[], const bgvariation UNUSED(b
  * before with the same pBase. pkey is the one before swapping sides. */
 
 extern SIMD_AVX_STACKALIGN void
+#if defined(USE_AVX512)
+EvaluateFromBase(const position512 * pp, const positionkey * pkey, const positionclass pc, basepos * pBase,
+#else
 EvaluateFromBase(const TanBoard anBoard, const positionkey * pkey, const positionclass pc, basepos * pBase,
+#endif
                  float arOutput[NUM_OUTPUTS])
 {
     const neuralnet *const pnn = (pc == CLASS_CONTACT) ? &nnContact : &nnCrashed;
     static const positionkey keyEmpty = { {0} };
     SSE_ALIGN(float arMore[2 * MORE_INPUTS]);
     float arZero[2 * MORE_INPUTS];
-    unsigned int aiInput[NUM_INPUTS];
-    float arDiff[NUM_INPUTS];
+    unsigned int aiInput[NUM_INPUTS + 16];
+    float arDiff[NUM_INPUTS + 16];
     unsigned int c;
 
+#if defined(USE_AVX512)
+    MoreInputs512(pp, pc, arMore);
+#else
     if (pc == CLASS_CONTACT)
         ContactMoreInputs(anBoard, arMore);
     else
         CrashedMoreInputs(anBoard, arMore);
+#endif
 
     if (!pBase->fSet)
         memset(arZero, 0, sizeof(arZero));
@@ -2131,7 +2304,11 @@ EvaluateFromBase(const TanBoard anBoard, const positionkey * pkey, const positio
         pBase->fSet = TRUE;
     }
 
+#if defined(USE_AVX512)
+    SanityCheck512(pp, arOutput);
+#else
     SanityCheck(anBoard, arOutput);
+#endif
 }
 
 #endif
@@ -2673,20 +2850,16 @@ typedef struct {
 static inline unsigned int
 MoveHash(const positionkey * pkey)
 {
-    /* All these moves are from the same position: most of the difference
-     * between them is where the player's own chequers are, in data[0..2] */
-    unsigned int h = pkey->data[0] * 0x9e3779b1u ^ pkey->data[1] * 0x85ebca77u ^ pkey->data[2] * 0xc2b2ae3du;
-
-    return h >> 24;
+    return MoveHashBits(pkey) >> 24;
 }
 
 static void
 SaveMoves(movelist * pml, movehash * pmh, unsigned int cMoves, unsigned int cPip, int anMoves[],
-          const TanBoard anBoard, int fPartial)
+          const positionkey * pkey, int fPartial)
 {
     unsigned int i, j, h;
     move *pm;
-    positionkey key;
+    const positionkey key = *pkey;
 
     if (fPartial) {
         /* Save all moves, even incomplete ones */
@@ -2710,8 +2883,6 @@ SaveMoves(movelist * pml, movehash * pmh, unsigned int cMoves, unsigned int cPip
         pml->cMaxMoves = cMoves;
         pml->cMaxPips = cPip;
     }
-
-    PositionKey(anBoard, &key);
 
     h = MoveHash(&key);
 
@@ -2759,40 +2930,27 @@ SaveMoves(movelist * pml, movehash * pmh, unsigned int cMoves, unsigned int cPip
 }
 
 /* The part of ApplySubMove() that GenerateMovesSub() needs for a move known
- * to be legal. The move is played on the board itself. */
+ * to be legal. It is played on the key of the position, where the numbers of
+ * chequers on 8 points are in the same word. */
 
 static inline void
-PlaySubMove(TanBoard anBoard, const int iSrc, const int nRoll, int *pfHit)
+PlaySubMove(positionkey * pkey, const int iSrc, const int iDest)
 {
-    const int iDest = iSrc - nRoll;
-
-    *pfHit = FALSE;
-    anBoard[1][iSrc]--;
+    if (iSrc == 24)
+        pkey->data[6] -= 1u << 4;
+    else
+        pkey->data[iSrc >> 3] -= 1u << (4 * (iSrc & 7));
 
     if (iDest >= 0) {
-        if (anBoard[0][23 - iDest]) {
-            anBoard[0][23 - iDest] = 0;
-            anBoard[0][24]++;
-            *pfHit = TRUE;
-        }
-        anBoard[1][iDest]++;
+        const int iOpp = 23 - iDest;
+        const unsigned int cShift = 4 * (iOpp & 7);
+        /* there may be a blot, but not more */
+        const unsigned int cHit = (pkey->data[3 + (iOpp >> 3)] >> cShift) & 0xf;
+
+        pkey->data[3 + (iOpp >> 3)] -= cHit << cShift;
+        pkey->data[6] += cHit;
+        pkey->data[iDest >> 3] += 1u << (4 * (iDest & 7));
     }
-}
-
-static inline void
-TakeBackSubMove(TanBoard anBoard, const int iSrc, const int nRoll, const int fHit)
-{
-    const int iDest = iSrc - nRoll;
-
-    if (iDest >= 0) {
-        anBoard[1][iDest]--;
-        if (fHit) {
-            anBoard[0][23 - iDest] = 1;
-            anBoard[0][24]--;
-        }
-    }
-
-    anBoard[1][iSrc]++;
 }
 
 /* occupied: the points with chequers of the player on roll, bit 24 is the bar
@@ -2802,10 +2960,10 @@ TakeBackSubMove(TanBoard anBoard, const int iSrc, const int nRoll, const int fHi
 
 static int
 GenerateMovesSub(movelist * pml, movehash * pmh, int anRoll[], int nMoveDepth,
-                 int iPip, int cPip, TanBoard anBoard, int anMoves[], int fPartial,
+                 int iPip, int cPip, const positionkey * pkey, int anMoves[], int fPartial,
                  const unsigned int occupied, const unsigned int blocked)
 {
-    int fHit, nRoll;
+    int nRoll;
     unsigned int m;
 
     if (nMoveDepth > 3 || !anRoll[nMoveDepth])
@@ -2837,25 +2995,23 @@ GenerateMovesSub(movelist * pml, movehash * pmh, int anRoll[], int nMoveDepth,
     while (m) {
         const int i = msb32((int) m);
         const int iDest = i - nRoll;
-        unsigned int after = occupied;
+        const unsigned int cChequers = i == 24 ? pkey->data[6] >> 4 : (pkey->data[i >> 3] >> (4 * (i & 7))) & 0xf;
+        unsigned int after = occupied ^ (unsigned int) (cChequers == 1) << i;
+        positionkey key = *pkey;
 
         m ^= 1u << i;
 
-        if (anBoard[1][i] == 1)
-            after ^= 1u << i;
         if (iDest >= 0)
             after |= 1u << iDest;
 
         anMoves[nMoveDepth * 2] = i;
         anMoves[nMoveDepth * 2 + 1] = iDest;
 
-        PlaySubMove(anBoard, i, nRoll, &fHit);
+        PlaySubMove(&key, i, iDest);
 
         if (GenerateMovesSub(pml, pmh, anRoll, nMoveDepth + 1, (i < 24 && anRoll[0] == anRoll[1]) ? i : 23,
-                             cPip + nRoll, anBoard, anMoves, fPartial, after, blocked))
-            SaveMoves(pml, pmh, nMoveDepth + 1, cPip + nRoll, anMoves, (ConstTanBoard) anBoard, fPartial);
-
-        TakeBackSubMove(anBoard, i, nRoll, fHit);
+                             cPip + nRoll, &key, anMoves, fPartial, after, blocked))
+            SaveMoves(pml, pmh, nMoveDepth + 1, cPip + nRoll, anMoves, &key, fPartial);
     }
 
     return fPartial;
@@ -2943,7 +3099,7 @@ GenerateMoves(movelist * pml, const TanBoard anBoard, int n0, int n1, int fParti
 {
 
     int anRoll[4], anMoves[8];
-    TanBoard anBoardMove;       /* the moves are played on this, then taken back */
+    positionkey key;
     movehash mh;
     pointmasks apm[2];
     unsigned int m, blocked = 0;
@@ -2953,7 +3109,7 @@ GenerateMoves(movelist * pml, const TanBoard anBoard, int n0, int n1, int fParti
     for (m = apm[0].made & 0xffffff; m; m &= m - 1)
         blocked |= 1u << (23 - lsb32(m) + 6);
 
-    memcpy(anBoardMove, anBoard, sizeof(anBoardMove));
+    PositionKey(anBoard, &key);
     memset(mh.asFirst, 0, sizeof(mh.asFirst));
 
     anRoll[0] = n0;
@@ -2963,13 +3119,13 @@ GenerateMoves(movelist * pml, const TanBoard anBoard, int n0, int n1, int fParti
 
     pml->cMoves = pml->cMaxMoves = pml->cMaxPips = pml->iMoveBest = 0;
     pml->amMoves = MT_Get_aMoves();
-    GenerateMovesSub(pml, &mh, anRoll, 0, 23, 0, anBoardMove, anMoves, fPartial,
+    GenerateMovesSub(pml, &mh, anRoll, 0, 23, 0, &key, anMoves, fPartial,
                      apm[1].occupied, blocked);
 
     if (anRoll[0] != anRoll[1]) {
         swap(anRoll, anRoll + 1);
 
-        GenerateMovesSub(pml, &mh, anRoll, 0, 23, 0, anBoardMove, anMoves, fPartial,
+        GenerateMovesSub(pml, &mh, anRoll, 0, 23, 0, &key, anMoves, fPartial,
                      apm[1].occupied, blocked);
     }
 
@@ -5387,6 +5543,189 @@ static int EvaluatePositionFull(NNState * nnStates, const TanBoard anBoard, floa
 #define MIN_PRUNE_MOVES 5
 #define MAX_PRUNE_MOVES (MIN_PRUNE_MOVES + 11)
 
+#if defined(USE_AVX512)
+extern unsigned int PruneMoves512(const movelist * pml, const cubeinfo * pci, const positionclass pc,
+                                  const unsigned int cBest, unsigned int aiBest[], basepos * pBase);
+#endif
+
+#if defined(USE_AVX512) && !defined(LOCKING_VERSION)
+
+/* UtilityME() for 16 positions, after what SanityCheck() does when there is
+ * contact. mOff0 and mOff1 are those where each side has borne off. */
+
+static inline __m512
+Utility512(const __m512 aOutput[NUM_OUTPUTS], const __mmask16 mOff0, const __mmask16 mOff1, const cubeinfo * pci)
+{
+    const __m512 one = _mm512_set1_ps(1.0f), noise = _mm512_set1_ps(1 / 10000.0f);
+    const __m512 w = aOutput[OUTPUT_WIN];
+    __m512 wg = _mm512_maskz_min_ps((__mmask16) ~mOff0, aOutput[OUTPUT_WINGAMMON], w);
+    __m512 wbg = _mm512_min_ps(aOutput[OUTPUT_WINBACKGAMMON], wg);
+    __m512 lg = _mm512_maskz_min_ps((__mmask16) ~mOff1, aOutput[OUTPUT_LOSEGAMMON], _mm512_sub_ps(one, w));
+    __m512 lbg = _mm512_min_ps(aOutput[OUTPUT_LOSEBACKGAMMON], lg);
+    __m512 r = _mm512_fmsub_ps(w, _mm512_set1_ps(2.0f), one);
+
+    wg = _mm512_maskz_mov_ps(_mm512_cmp_ps_mask(wg, noise, _CMP_GE_OQ), wg);
+    wbg = _mm512_maskz_mov_ps(_mm512_cmp_ps_mask(wbg, noise, _CMP_GE_OQ), wbg);
+    lg = _mm512_maskz_mov_ps(_mm512_cmp_ps_mask(lg, noise, _CMP_GE_OQ), lg);
+    lbg = _mm512_maskz_mov_ps(_mm512_cmp_ps_mask(lbg, noise, _CMP_GE_OQ), lbg);
+
+    if (!pci->nMatchTo)
+        return _mm512_add_ps(r, _mm512_add_ps(_mm512_sub_ps(wg, lg), _mm512_sub_ps(wbg, lbg)));
+
+    r = _mm512_fmadd_ps(wg, _mm512_set1_ps(pci->arGammonPrice[pci->fMove]), r);
+    r = _mm512_fnmadd_ps(lg, _mm512_set1_ps(pci->arGammonPrice[!pci->fMove]), r);
+    r = _mm512_fmadd_ps(wbg, _mm512_set1_ps(pci->arGammonPrice[2 + pci->fMove]), r);
+
+    return _mm512_fnmadd_ps(lbg, _mm512_set1_ps(pci->arGammonPrice[2 + !pci->fMove]), r);
+}
+
+/* Put the numbers of the cBest lowest of the c scores of ar[] in aiBest[]:
+ * those with less than cBest others below them. The first ones are better
+ * among equals. ar[] needs room for a multiple of 16 of them. */
+
+static inline unsigned int
+LowestScores512(float ar[], const unsigned int c, const unsigned int cBest, unsigned int aiBest[])
+{
+    unsigned int i, j, k = 0;
+
+    for (j = c; j & 15; j++)
+        ar[j] = 1e9f;
+
+    for (i = 0; i < c; i++) {
+        const __m512 v = _mm512_set1_ps(ar[i]);
+        unsigned int cBelow = 0;
+
+        for (j = 0; j < c; j += 16) {
+            const __mmask16 mBefore = (__mmask16) (i >= j + 16 ? 0xffff : i > j ? (1u << (i - j)) - 1 : 0);
+            const __m512 w = _mm512_load_ps(ar + j);
+
+            cBelow += (unsigned int) _mm_popcnt_u32(_mm512_cmp_ps_mask(w, v, _CMP_LT_OQ)
+                                                    | (_mm512_cmp_ps_mask(w, v, _CMP_EQ_OQ) & mBefore));
+        }
+        aiBest[k] = i;
+        k += cBelow < cBest;
+    }
+
+    return k;
+}
+
+/* PruneMoves() for positions that are all of the same class pc, or else it
+ * returns 0. The moves are not compared one by one while they are
+ * evaluated: how that goes is random and can't be predicted. */
+
+extern SIMD_AVX_STACKALIGN unsigned int
+PruneMoves512(const movelist * pml, const cubeinfo * pci, const positionclass pc, const unsigned int cBest,
+              unsigned int aiBest[], basepos * pBase)
+{
+    const neuralnet *const pnn = (pc == CLASS_CONTACT) ? &nnpContact : (pc == CLASS_CRASHED) ? &nnpCrashed : &nnpRace;
+    const float *const arPointSums = aarPruningSums[pc - CLASS_RACE];
+    const unsigned int c = pml->cMoves;
+    float ar[MAX_INCOMPLETE_MOVES + 32] __attribute__ ((aligned(64)));
+    unsigned int ai[MAX_INCOMPLETE_MOVES + 32];
+    position512 base;
+    unsigned int i, j;
+    cubeinfo ci = *pci;
+
+    ci.fMove = !ci.fMove;
+
+    KeyToPosition512(&base, &pBase->key);
+    if (!pBase->fSet) {
+        /* the position before the move */
+        static const unsigned char auchEmpty[64] = { 0 };
+        const uint64_t mBase = base.apm[0].occupied | (uint64_t) base.apm[1].occupied << 32;
+
+        _mm512_store_ps(pBase->arSum, NeuralNetPointSums512(arPointSums, pnn->arHiddenThreshold, auchEmpty, base.ab, mBase));
+        pBase->fSet = TRUE;
+    }
+
+    for (i = 0; i < c; i += 16) {
+        const unsigned int cBatch = MIN(c - i, 16);
+        __m512 aSum[16], aOutput[NUM_OUTPUTS];
+        __mmask16 mOff0 = 0, mOff1 = 0;
+        __mmask16 mNoContact = 0;
+
+        for (j = 0; j < cBatch; j++) {
+            position512 p;
+
+            KeyToPosition512(&p, &pml->amMoves[i + j].key);
+            if (unlikely(ClassifyPosition512(&p) != pc))
+                return 0;
+
+            aSum[j] = NeuralNetPointSums512(arPointSums, pBase->arSum, base.ab, p.ab,
+                                            _mm512_cmpneq_epu8_mask(_mm512_load_si512(p.ab), _mm512_load_si512(base.ab)));
+            mOff0 |= (__mmask16) ((p.anTotal[0] < 15) << j);
+            mOff1 |= (__mmask16) ((p.anTotal[1] < 15) << j);
+            mNoContact |= (__mmask16) ((p.anBack[0] + p.anBack[1] < 24) << j);
+        }
+
+        NeuralNetEvaluateSums512(pnn, aSum, cBatch, aOutput);
+
+        if (unlikely(mNoContact)) {
+            /* one at a time, for SanityCheck() */
+            float aar[NUM_OUTPUTS][16] __attribute__ ((aligned(64)));
+            unsigned int k;
+
+            for (k = 0; k < NUM_OUTPUTS; k++)
+                _mm512_store_ps(aar[k], aOutput[k]);
+            for (j = 0; j < cBatch; j++) {
+                SSE_ALIGN(float arOutput[8]);
+                position512 p;
+
+                for (k = 0; k < NUM_OUTPUTS; k++)
+                    arOutput[k] = aar[k][j];
+                KeyToPosition512(&p, &pml->amMoves[i + j].key);
+                if (pc == CLASS_RACE && ((p.anTotal[0] == 15 && p.anBack[0] >= 18)
+                                         || (p.anTotal[1] == 15 && p.anBack[1] >= 18))) {
+                    /* special evaluation of backgammons
+                     * overrides net output */
+                    TanBoard anBoard;
+
+                    Position512ToBoard(&p, anBoard);
+                    EvalRaceBG((ConstTanBoard) anBoard, arOutput, VARIATION_STANDARD);
+                }
+                SanityCheck512(&p, arOutput);
+                ar[i + j] = UtilityME(arOutput, &ci);
+            }
+        } else
+            _mm512_store_ps(ar + i, Utility512(aOutput, mOff0, mOff1, &ci));
+    }
+
+    if (c <= 64)
+        return LowestScores512(ar, c, cBest, aiBest);
+
+    /* Long lists: forget the moves that are worse than the last one we would
+     * keep out of the first 64 */
+    {
+        unsigned int aiFirst[MAX_PRUNE_MOVES + 1];
+        const unsigned int cFirst = LowestScores512(ar, 64, cBest, aiFirst);
+        const __m512i index = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        unsigned int cLeft = 0;
+        float rMax = ar[aiFirst[0]];
+        unsigned int k;
+
+        for (i = 1; i < cFirst; i++)
+            rMax = MAX(rMax, ar[aiFirst[i]]);
+
+        for (i = 0; i < c; i += 16) {
+            const __mmask16 mIn = (__mmask16) (c - i >= 16 ? 0xffff : (1u << (c - i)) - 1);
+            const __m512 v = _mm512_load_ps(ar + i);
+            const __mmask16 m = _mm512_mask_cmp_ps_mask(mIn, v, _mm512_set1_ps(rMax), _CMP_LE_OQ);
+
+            _mm512_storeu_si512(ai + cLeft, _mm512_maskz_compress_epi32(m, _mm512_add_epi32(index, _mm512_set1_epi32((int) i))));
+            _mm512_storeu_ps(ar + cLeft, _mm512_maskz_compress_ps(m, v));
+            cLeft += (unsigned int) _mm_popcnt_u32(m);
+        }
+
+        k = LowestScores512(ar, cLeft, cBest, aiBest);
+        for (i = 0; i < k; i++)
+            aiBest[i] = ai[aiBest[i]];
+
+        return k;
+    }
+}
+
+#endif
+
 /* The cache entries are fetched for this many moves at a time */
 #define PREFETCH_MOVES 32
 
@@ -5395,7 +5734,7 @@ static int EvaluatePositionFull(NNState * nnStates, const TanBoard anBoard, floa
  * different classes: these nets can't compare them. */
 
 static SIMD_AVX_STACKALIGN unsigned int
-PruneMoves(NNState * nnStates, movelist * pml, cubeinfo * const pci, unsigned int bmovesi[MAX_PRUNE_MOVES]
+PruneMoves(NNState * nnStates, movelist * pml, cubeinfo * const pci, unsigned int bmovesi[MAX_PRUNE_MOVES + 1]
 #if defined(USE_SIMD_INSTRUCTIONS)
            , basepos aBase[3]
 #endif
@@ -5412,6 +5751,18 @@ PruneMoves(NNState * nnStates, movelist * pml, cubeinfo * const pci, unsigned in
             bmovesi[i] = i;
         return pml->cMoves;
     }
+
+#if defined(USE_AVX512)
+    {
+        position512 p;
+
+        KeyToPosition512(&p, &pml->amMoves[0].key);
+        evalClass = ClassifyPosition512(&p);
+        if (evalClass < CLASS_RACE)
+            return 0;
+        return PruneMoves512(pml, pci, evalClass, prune_moves, bmovesi, &aBase[evalClass - CLASS_RACE]);
+    }
+#else
 
     pci->fMove = !pci->fMove;
     bmovesi[0] = 0;
@@ -5511,6 +5862,7 @@ PruneMoves(NNState * nnStates, movelist * pml, cubeinfo * const pci, unsigned in
     pci->fMove = !pci->fMove;
 
     return i == pml->cMoves ? prune_moves : 0;
+#endif
 }
 
 #define NUM_ROLLS 21
@@ -5535,18 +5887,18 @@ typedef struct {
 static unsigned int
 AddCandidate(candidates * pc, const positionkey * pkey, const int nEvalContext)
 {
-    evalcache ec;
-    cacheHash h;
     unsigned int i;
 
-    SwapKey(pkey, &ec.key);
-    ec.nEvalContext = nEvalContext;
-    h = CacheGetHash(&ec);
-
-    for (i = (unsigned int) h.nCheck;; i++) {
+    for (i = MoveHashBits(pkey) >> 16;; i++) {
         unsigned short *const pi = &pc->aiHash[i & (CANDIDATE_HASH_SIZE - 1)];
 
         if (*pi == 0) {
+            evalcache ec;
+            cacheHash h;
+
+            SwapKey(pkey, &ec.key);
+            ec.nEvalContext = nEvalContext;
+            h = CacheGetHash(&ec);
             CopyKey(*pkey, pc->akey[pc->c]);
             pc->ah[pc->c] = h;
             *pi = (unsigned short) ++pc->c;
@@ -5580,12 +5932,20 @@ FindBestMovesInEval(const TanBoard anBoardIn, TanBoard aanBoardOut[NUM_ROLLS], c
     int r = 0;                  /* return value */
 #if defined(USE_SIMD_INSTRUCTIONS)
     basepos aBasePruning[3], aBase[3];
+#if defined(USE_AVX512)
+    SSE_ALIGN(float aarSumPruning[3][16]);
+#else
     const neuralnet *const apnnPruning[] = { &nnpRace, &nnpCrashed, &nnpContact };
+#endif
     const neuralnet *const apnn[] = { &nnRace, &nnCrashed, &nnContact };
 
     for (i = 0; i < 3; i++) {
         PositionKey(anBoardIn, &aBasePruning[i].key);
+#if defined(USE_AVX512)
+        aBasePruning[i].arSum = aarSumPruning[i];
+#else
         aBasePruning[i].arSum = g_alloca(apnnPruning[i]->cHidden * sizeof(float));
+#endif
         aBasePruning[i].fSet = FALSE;
         aBase[i].arSum = g_alloca(apnn[i]->cHidden * sizeof(float));
         aBase[i].arMore = g_alloca(2 * MORE_INPUTS * sizeof(float));
@@ -5604,7 +5964,7 @@ FindBestMovesInEval(const TanBoard anBoardIn, TanBoard aanBoardOut[NUM_ROLLS], c
     for (n0 = 1; n0 <= 6; n0++)
         for (n1 = 1; n1 <= n0; n1++, iRoll++) {
             movelist ml;
-            unsigned int bmovesi[MAX_PRUNE_MOVES];
+            unsigned int bmovesi[MAX_PRUNE_MOVES + 1];
 
             GenerateMoves(&ml, anBoardIn, n0, n1, FALSE);
             ac[iRoll] = 0;
@@ -5647,16 +6007,28 @@ FindBestMovesInEval(const TanBoard anBoardIn, TanBoard aanBoardOut[NUM_ROLLS], c
         SSE_ALIGN(float arEval[NUM_ROLLOUT_OUTPUTS]);
         positionclass pc;
 
+#if defined(USE_AVX512)
+        position512 p;
+
+        KeyToPosition512(&p, &cand.akey[i]);
+        pc = ClassifyPosition512(&p);
+        /* the board is not used if there is contact */
+        if (pc < CLASS_CRASHED)
+            Position512ToBoard(&p, anBoard);
+#else
         PositionFromKeySwapped(anBoard, &cand.akey[i]);
 
         pc = ClassifyPosition((ConstTanBoard) anBoard, VARIATION_STANDARD);
+#endif
 
         if (pc < CLASS_CRASHED)
             r = GeneralEvaluationEPlied(nnStates, arEval, (ConstTanBoard) anBoard, &ciOpp, pec, 0);
         else {
             /* the same, without going through the cache for cubeful equities */
             if (!cCache || !CacheLookup(&cEval, cand.ah[i], arEval, NULL)) {
-#if defined(USE_SIMD_INSTRUCTIONS)
+#if defined(USE_AVX512)
+                EvaluateFromBase(&p, &cand.akey[i], pc, &aBase[pc - CLASS_RACE], arEval);
+#elif defined(USE_SIMD_INSTRUCTIONS)
                 EvaluateFromBase((ConstTanBoard) anBoard, &cand.akey[i], pc, &aBase[pc - CLASS_RACE], arEval);
 #else
                 r = EvaluatePositionFull(nnStates, (ConstTanBoard) anBoard, arEval, &ciOpp, &ecBasic, 0, pc);

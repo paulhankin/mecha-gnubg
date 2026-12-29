@@ -308,6 +308,30 @@ ActiveInputs(const float arInput[], const float arBase[], const unsigned int cIn
     unsigned int c = 0;
     unsigned int k;
 
+#if defined(USE_AVX512)
+    for (; i + 16 <= cInput; i += 16) {
+        const __m512 in = _mm512_loadu_ps(arInput + i);
+        const __m512 base = arBase ? _mm512_loadu_ps(arBase + i) : _mm512_setzero_ps();
+        const __mmask16 m = _mm512_cmp_ps_mask(in, base, _CMP_NEQ_UQ);
+        const __m512i ai = _mm512_add_epi32(_mm512_set1_epi32((int) i),
+                                            _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
+
+        _mm512_storeu_si512(aiInput + c, _mm512_maskz_compress_epi32(m, ai));
+        _mm512_storeu_ps(arDiff + c, _mm512_maskz_compress_ps(m, _mm512_sub_ps(in, base)));
+        c += (unsigned int) __builtin_popcount(m);
+    }
+
+    for (; i < cInput; i++) {
+        const float r = arInput[i] - (arBase ? arBase[i] : 0.0f);
+
+        aiInput[c] = i;
+        arDiff[c] = r;
+        c += (r != 0.0f);
+    }
+
+    return c;
+#endif
+
 #if defined(HAVE___BUILTIN_CLZ) && (defined(USE_AVX) || defined(HAVE_SSE))
     while (i + VEC_SIZE <= cInput) {
         /* 64 inputs at a time */
@@ -463,6 +487,113 @@ OutputNodes(const neuralnet * restrict pnn, const float ar[], const unsigned int
  * their thresholds) and the inputs that are different. Save the new sums to
  * arSave[] if it is not NULL. */
 
+#if defined(USE_AVX512)
+
+/* The same as sigmoid_ps(), with vectors of 16 */
+
+static inline __m512
+sigmoid_denominator_ps512(const __m512 xin)
+{
+    const __m512 x = _mm512_mul_ps(_mm512_min_ps(xin, _mm512_set1_ps(10.0f)), _mm512_set1_ps(10.0f));
+    const __m512 k = _mm512_roundscale_ps(x, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+    const __m512 z = _mm512_mul_ps(k, _mm512_set1_ps(0.144269504f));
+    const __m512 f = _mm512_reduce_ps(z, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+    __m512 p = _mm512_fmadd_ps(_mm512_set1_ps(0.013555744f), f, _mm512_set1_ps(0.052032366f));
+
+    p = _mm512_fmadd_ps(p, f, _mm512_set1_ps(0.241379772f));
+    p = _mm512_fmadd_ps(p, f, _mm512_set1_ps(0.693032117f));
+    p = _mm512_fmadd_ps(p, f, _mm512_set1_ps(1.0f));
+    p = _mm512_scalef_ps(p, z);
+    p = _mm512_fmadd_ps(p, _mm512_fmadd_ps(_mm512_sub_ps(x, k), _mm512_set1_ps(0.1f), _mm512_set1_ps(1.0f)),
+                        _mm512_set1_ps(1.0f));
+
+    return _mm512_mask_sub_ps(p, _mm512_cmp_ps_mask(x, _mm512_set1_ps(100.0f), _CMP_GE_OQ), p,
+                              _mm512_set1_ps(22026.4658f - 19930.3704f));
+}
+
+static inline __m512
+sigmoid_ps512(const __m512 x)
+{
+    const __m512 d = sigmoid_denominator_ps512(_mm512_abs_ps(x));
+    __m512 r = _mm512_rcp14_ps(d);
+
+    /* one iteration of Newton's method is as good as a division here */
+    r = _mm512_fmadd_ps(r, _mm512_fnmadd_ps(d, r, _mm512_set1_ps(1.0f)), r);
+
+    return _mm512_mask_sub_ps(r, _mm512_movepi32_mask(_mm512_castps_si512(x)), _mm512_set1_ps(1.0f), r);
+}
+
+/* Calculate the output nodes from cHidden / 16 vectors of hidden ones */
+
+static inline void
+OutputNodes512(const neuralnet * restrict pnn, const __m512 hidden[], const unsigned int cHidden, float arOutput[])
+{
+    __m512 sum[NUM_NN_OUTPUTS];
+    __m512 v0, v1, v2;
+    __m256 v;
+    unsigned int i, j;
+
+    for (j = 0; j < NUM_NN_OUTPUTS; j++)
+        sum[j] = _mm512_mul_ps(hidden[0], _mm512_loadu_ps(pnn->arOutputWeight + j * cHidden));
+
+    for (i = 1; i < cHidden / 16; i++)
+        for (j = 0; j < NUM_NN_OUTPUTS; j++)
+            sum[j] = _mm512_fmadd_ps(hidden[i], _mm512_loadu_ps(pnn->arOutputWeight + j * cHidden + i * 16), sum[j]);
+
+    /* Add the elements of each vector: from 5 of 16 to 1 of 8 that has the
+     * 4 first sums in one half and the last one in the other */
+    v0 = _mm512_add_ps(_mm512_unpacklo_ps(sum[0], sum[1]), _mm512_unpackhi_ps(sum[0], sum[1]));
+    v1 = _mm512_add_ps(_mm512_unpacklo_ps(sum[2], sum[3]), _mm512_unpackhi_ps(sum[2], sum[3]));
+    v2 = _mm512_add_ps(sum[4], _mm512_permute_ps(sum[4], 0xee));
+    v0 = _mm512_add_ps(_mm512_shuffle_ps(v0, v1, 0x44), _mm512_shuffle_ps(v0, v1, 0xee));
+    v2 = _mm512_add_ps(v2, _mm512_movehdup_ps(v2));
+    /* v0: 4 sums in each quarter; v2: the last one, first in each quarter */
+    v0 = _mm512_add_ps(_mm512_shuffle_f32x4(v0, v2, 0x44), _mm512_shuffle_f32x4(v0, v2, 0xee));
+    v = _mm512_castps512_ps256(_mm512_add_ps(_mm512_shuffle_f32x4(v0, v0, 0x08), _mm512_shuffle_f32x4(v0, v0, 0x0d)));
+
+    v = _mm256_mul_ps(_mm256_add_ps(v, _mm256_maskz_loadu_ps(0x1f, pnn->arOutputThreshold)),
+                      _mm256_set1_ps(-pnn->rBetaOutput));
+    {
+        /* the division is exact, unlike for the hidden nodes */
+        const __m256 r = _mm256_div_ps(ones.ps, sigmoid_denominator_ps(_mm256_and_ps(v, abs_mask.ps)));
+
+        _mm256_mask_storeu_ps(arOutput, 0x1f, _mm256_mask_sub_ps(r, _mm256_movepi32_mask(_mm256_castps_si256(v)), ones.ps, r));
+    }
+}
+
+/* All the hidden nodes of the main nets fit in 8 registers */
+
+static void
+EvaluateFrom128(const neuralnet * restrict pnn, const float arFrom[], const unsigned int aiInput[],
+                const float arDiff[], const unsigned int cActive, float arSave[], float arOutput[])
+{
+    const __m512 scalevec = _mm512_set1_ps(-pnn->rBetaHidden);
+    __m512 sum[8];
+    unsigned int i, j;
+
+    for (j = 0; j < 8; j++)
+        sum[j] = _mm512_loadu_ps(arFrom + j * 16);
+
+    for (i = 0; i < cActive; i++) {
+        const float *const pr = pnn->arHiddenWeight + aiInput[i] * 128;
+        const __m512 input = _mm512_set1_ps(arDiff[i]);
+
+        for (j = 0; j < 8; j++)
+            sum[j] = _mm512_fmadd_ps(input, _mm512_loadu_ps(pr + j * 16), sum[j]);
+    }
+
+    if (arSave)
+        for (j = 0; j < 8; j++)
+            _mm512_storeu_ps(arSave + j * 16, sum[j]);
+
+    for (j = 0; j < 8; j++)
+        sum[j] = sigmoid_ps512(_mm512_mul_ps(sum[j], scalevec));
+
+    OutputNodes512(pnn, sum, 128, arOutput);
+}
+
+#endif
+
 extern void
 NeuralNetEvaluateFrom(const neuralnet * restrict pnn, const float arFrom[], const unsigned int aiInput[],
                       const float arDiff[], const unsigned int cActive, float arSave[], float arOutput[])
@@ -470,6 +601,13 @@ NeuralNetEvaluateFrom(const neuralnet * restrict pnn, const float arFrom[], cons
     const unsigned int cHidden = pnn->cHidden;
     SSE_ALIGN(float ar[cHidden]);
     unsigned int i = 0;
+
+#if defined(USE_AVX512)
+    if (cHidden == 128) {
+        EvaluateFrom128(pnn, arFrom, aiInput, arDiff, cActive, arSave, arOutput);
+        return;
+    }
+#endif
 
     /* Calculate activity at hidden nodes */
     for (; i + 8 * VEC_SIZE <= cHidden; i += 8 * VEC_SIZE)
@@ -502,10 +640,16 @@ NeuralNetPointSums(const neuralnet * pnn)
     const unsigned int cHidden = pnn->cHidden;
     float *const ar = sse_malloc(NN_POINTS * 16 * cHidden * sizeof(float));
     unsigned int iPoint, n, i, j;
+    unsigned int iSecond = 25;
 
     g_assert(pnn->cInput == 200);
 
     memset(ar, 0, NN_POINTS * 16 * cHidden * sizeof(float));
+#if defined(USE_AVX512)
+    if (cHidden == 16)
+        /* the points of the second side start at number 32 here */
+        iSecond = 32;
+#endif
 
     for (iPoint = 0; iPoint < 50; iPoint++)
         for (n = 1; n < 16; n++)
@@ -521,7 +665,7 @@ NeuralNetPointSums(const neuralnet * pnn)
                     r = (n < 3 ? n : 3) == i + 1 ? 1.0f : 0.0f;
 
                 for (j = 0; j < cHidden; j++)
-                    ar[(iPoint * 16 + n) * cHidden + j] += r * prWeight[j];
+                    ar[((iPoint < 25 ? iPoint : iPoint - 25 + iSecond) * 16 + n) * cHidden + j] += r * prWeight[j];
             }
 
     return ar;
@@ -610,6 +754,130 @@ NeuralNetEvaluatePoints(const neuralnet * restrict pnn, const float arPointSums[
 #endif
 }
 
+#if defined(USE_AVX512)
+
+/* Add nodes that do nothing to a net with 8 hidden ones, for it to have 16 */
+
+extern void
+NeuralNetPad512(neuralnet * pnn)
+{
+    const unsigned int cHidden = pnn->cHidden;
+    float *const arHidden = sse_malloc(pnn->cInput * 16 * sizeof(float));
+    float *const arOutput = sse_malloc(pnn->cOutput * 16 * sizeof(float));
+    float *const arThreshold = sse_malloc(16 * sizeof(float));
+    unsigned int i, j;
+
+    g_assert(cHidden < 16);
+
+    for (j = 0; j < 16; j++) {
+        for (i = 0; i < pnn->cInput; i++)
+            arHidden[i * 16 + j] = j < cHidden ? pnn->arHiddenWeight[i * cHidden + j] : 0.0f;
+        for (i = 0; i < pnn->cOutput; i++)
+            arOutput[i * 16 + j] = j < cHidden ? pnn->arOutputWeight[i * cHidden + j] : 0.0f;
+        arThreshold[j] = j < cHidden ? pnn->arHiddenThreshold[j] : 0.0f;
+    }
+
+    sse_free(pnn->arHiddenWeight);
+    sse_free(pnn->arOutputWeight);
+    sse_free(pnn->arHiddenThreshold);
+    pnn->arHiddenWeight = arHidden;
+    pnn->arOutputWeight = arOutput;
+    pnn->arHiddenThreshold = arThreshold;
+    pnn->cHidden = 16;
+}
+
+/* Swap the rows and the columns of a 16x16 matrix */
+
+static inline void
+Transpose512(__m512 a[16])
+{
+    __m512 b[16];
+    unsigned int i, j;
+
+    for (i = 0; i < 16; i += 4) {
+        const __m512 t0 = _mm512_unpacklo_ps(a[i], a[i + 1]), t1 = _mm512_unpackhi_ps(a[i], a[i + 1]);
+        const __m512 t2 = _mm512_unpacklo_ps(a[i + 2], a[i + 3]), t3 = _mm512_unpackhi_ps(a[i + 2], a[i + 3]);
+
+        b[i] = _mm512_shuffle_ps(t0, t2, 0x44);
+        b[i + 1] = _mm512_shuffle_ps(t0, t2, 0xee);
+        b[i + 2] = _mm512_shuffle_ps(t1, t3, 0x44);
+        b[i + 3] = _mm512_shuffle_ps(t1, t3, 0xee);
+    }
+
+    for (j = 0; j < 4; j++) {
+        const __m512 t0 = _mm512_shuffle_f32x4(b[j], b[j + 4], 0x88), t1 = _mm512_shuffle_f32x4(b[j], b[j + 4], 0xdd);
+        const __m512 t2 = _mm512_shuffle_f32x4(b[j + 8], b[j + 12], 0x88);
+        const __m512 t3 = _mm512_shuffle_f32x4(b[j + 8], b[j + 12], 0xdd);
+
+        a[j] = _mm512_shuffle_f32x4(t0, t2, 0x88);
+        a[j + 4] = _mm512_shuffle_f32x4(t1, t3, 0x88);
+        a[j + 8] = _mm512_shuffle_f32x4(t0, t2, 0xdd);
+        a[j + 12] = _mm512_shuffle_f32x4(t1, t3, 0xdd);
+    }
+}
+
+/* The sums of the 16 hidden nodes of a pruning net for a position that has
+ * auchNew[p] chequers on the points p where it is different from another
+ * one, that has auchOld[p] there and the sums arFrom[]. These points are the
+ * bits set in m. Points 32 to 56 are those of the second side. */
+
+extern __m512
+NeuralNetPointSums512(const float arPointSums[], const float arFrom[], const unsigned char auchOld[64],
+                      const unsigned char auchNew[64], uint64_t m)
+{
+    __m512 sum = _mm512_load_ps(arFrom);
+    unsigned int i;
+
+    /* Most moves change up to 4 points: always do that many, for the end of
+     * the loop to be predictable. Point 63 is always empty. */
+    for (i = 0; i < 4 || m; i++, m &= m - 1) {
+        const unsigned int p = (unsigned int) _tzcnt_u64(m | (uint64_t) 1 << 63);
+        const float *const pr = arPointSums + p * 256;
+
+        sum = _mm512_add_ps(sum, _mm512_sub_ps(_mm512_load_ps(pr + auchNew[p] * 16), _mm512_load_ps(pr + auchOld[p] * 16)));
+    }
+
+    return sum;
+}
+
+/* Evaluate such a net for c positions, up to 16 of them, from the sums of
+ * their hidden nodes. Put each output for all of them in one vector. */
+
+extern void
+NeuralNetEvaluateSums512(const neuralnet * restrict pnn, __m512 aSum[16], const unsigned int c,
+                         __m512 aOutput[NUM_NN_OUTPUTS])
+{
+    const __m512 scalevec = _mm512_set1_ps(-pnn->rBetaHidden);
+    unsigned int i, j;
+
+    for (i = 0; i < c; i++)
+        aSum[i] = sigmoid_ps512(_mm512_mul_ps(aSum[i], scalevec));
+    for (; i < 16; i++)
+        aSum[i] = _mm512_setzero_ps();
+
+    Transpose512(aSum);
+
+    for (j = 0; j < NUM_NN_OUTPUTS; j++) {
+        const float *const pr = pnn->arOutputWeight + j * 16;
+        /* 4 sums, since each addition has to wait for the previous one */
+        __m512 s0 = _mm512_fmadd_ps(aSum[0], _mm512_set1_ps(pr[0]), _mm512_set1_ps(pnn->arOutputThreshold[j]));
+        __m512 s1 = _mm512_mul_ps(aSum[1], _mm512_set1_ps(pr[1]));
+        __m512 s2 = _mm512_mul_ps(aSum[2], _mm512_set1_ps(pr[2]));
+        __m512 s3 = _mm512_mul_ps(aSum[3], _mm512_set1_ps(pr[3]));
+
+        for (i = 4; i < 16; i += 4) {
+            s0 = _mm512_fmadd_ps(aSum[i], _mm512_set1_ps(pr[i]), s0);
+            s1 = _mm512_fmadd_ps(aSum[i + 1], _mm512_set1_ps(pr[i + 1]), s1);
+            s2 = _mm512_fmadd_ps(aSum[i + 2], _mm512_set1_ps(pr[i + 2]), s2);
+            s3 = _mm512_fmadd_ps(aSum[i + 3], _mm512_set1_ps(pr[i + 3]), s3);
+        }
+        s0 = _mm512_add_ps(_mm512_add_ps(s0, s1), _mm512_add_ps(s2, s3));
+        aOutput[j] = sigmoid_ps512(_mm512_mul_ps(s0, _mm512_set1_ps(-pnn->rBetaOutput)));
+    }
+}
+
+#endif
+
 /* List the inputs from number iFirst, a multiple of 8, that are different
  * between arInput[] and arBase[] */
 
@@ -632,8 +900,8 @@ extern int
 NeuralNetEvaluateSSE(const neuralnet * restrict pnn, /*lint -e{818} */ float arInput[],
                      float arOutput[], NNState * pnState)
 {
-    unsigned int aiInput[MAX_NN_INPUTS];
-    float arDiff[MAX_NN_INPUTS];
+    unsigned int aiInput[MAX_NN_INPUTS + 16];
+    float arDiff[MAX_NN_INPUTS + 16];
     const float *arFrom = pnn->arHiddenThreshold;
     const float *arBase = NULL;
     float *arSave = NULL;

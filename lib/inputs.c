@@ -37,7 +37,12 @@
 typedef float float_vector[4];
 #endif /* USE_SIMD_INSTRUCTIONS */
 
+#if defined(USE_AVX512)
+/* ALIGN_SIZE is more than these need */
+typedef float float_vec_aligned[8] __attribute__ ((aligned(32)));
+#else
 typedef SSE_ALIGN(float float_vec_aligned[sizeof(float_vector)/sizeof(float)]);
+#endif
 
 SSE_ALIGN (static float_vec_aligned inpvec[16]) = {
     /*  0 */  { 0.0, 0.0, 0.0, 0.0},

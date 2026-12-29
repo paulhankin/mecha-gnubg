@@ -27,7 +27,11 @@
 #include "common.h"
 
 #if defined(USE_AVX)
+#if defined(USE_AVX512)
+#define ALIGN_SIZE 64           /* the size of a cache line */
+#else
 #define ALIGN_SIZE 32
+#endif
 #define VEC_SIZE 8
 #define LOG2VEC_SIZE 3
 #define float_vector __m256

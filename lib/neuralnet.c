@@ -542,6 +542,15 @@ CheckSSE(void)
 
 #endif /* USE_AVX */
 
+#if defined(USE_AVX512)
+    /* This also checks that the OS saves the registers. The other extensions
+     * that are needed come with the last one. */
+    if (result == 1 && !(__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl")
+                         && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq")
+                         && __builtin_cpu_supports("avx512cd") && __builtin_cpu_supports("avx512vnni")))
+        result = 0;
+#endif
+
     return result;
 }
 

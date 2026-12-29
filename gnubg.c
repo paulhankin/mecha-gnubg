@@ -564,6 +564,8 @@ static char const *aszBuildInfo[] = {
 #if defined(USE_SIMD_INSTRUCTIONS)
 #if defined(USE_SSE2)
     N_("SSE/SSE2 supported."),
+#elif defined(USE_AVX512)
+    N_("AVX-512 supported."),
 #elif defined(USE_AVX)
     N_("AVX supported."),
 #elif defined(USE_SSE)
