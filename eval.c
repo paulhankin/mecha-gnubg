@@ -2755,10 +2755,32 @@ ApplyMove(TanBoard anBoard, const int anMove[8], const int fCheckLegal)
     return 0;
 }
 
-static void
-SaveMoves(movelist * pml, unsigned int cMoves, unsigned int cPip, int anMoves[], const TanBoard anBoard, int fPartial)
+/* A hash table of the positions reached so far, to find duplicates.
+ * asFirst[h] is the first move whose position hashes to h and asNext[i] the
+ * one after move i, both with 1 added to them; 0 is the end of the list. */
+
+#define MOVE_HASH_SIZE 256
+
+typedef struct {
+    unsigned short asFirst[MOVE_HASH_SIZE];
+    unsigned short asNext[MAX_INCOMPLETE_MOVES];
+} movehash;
+
+static inline unsigned int
+MoveHash(const positionkey * pkey)
 {
-    unsigned int i, j;
+    /* All these moves are from the same position: most of the difference
+     * between them is where the player's own chequers are, in data[0..2] */
+    unsigned int h = pkey->data[0] * 0x9e3779b1u ^ pkey->data[1] * 0x85ebca77u ^ pkey->data[2] * 0xc2b2ae3du;
+
+    return h >> 24;
+}
+
+static void
+SaveMoves(movelist * pml, movehash * pmh, unsigned int cMoves, unsigned int cPip, int anMoves[],
+          const TanBoard anBoard, int fPartial)
+{
+    unsigned int i, j, h;
     move *pm;
     positionkey key;
 
@@ -2776,8 +2798,10 @@ SaveMoves(movelist * pml, unsigned int cMoves, unsigned int cPip, int anMoves[],
         if (cMoves < pml->cMaxMoves || cPip < pml->cMaxPips)
             return;
 
-        if (cMoves > pml->cMaxMoves || cPip > pml->cMaxPips)
+        if (pml->cMoves && (cMoves > pml->cMaxMoves || cPip > pml->cMaxPips)) {
             pml->cMoves = 0;
+            memset(pmh->asFirst, 0, sizeof(pmh->asFirst));
+        }
 
         pml->cMaxMoves = cMoves;
         pml->cMaxPips = cPip;
@@ -2785,9 +2809,11 @@ SaveMoves(movelist * pml, unsigned int cMoves, unsigned int cPip, int anMoves[],
 
     PositionKey(anBoard, &key);
 
-    for (i = 0; i < pml->cMoves; i++) {
+    h = MoveHash(&key);
 
-        pm = &(pml->amMoves[i]);
+    for (i = pmh->asFirst[h]; i; i = pmh->asNext[i - 1]) {
+
+        pm = &(pml->amMoves[i - 1]);
 
         if (EqualKeys(key, pm->key)) {
             if (cMoves > pm->cMoves || cPip > pm->cPips) {
@@ -2822,7 +2848,8 @@ SaveMoves(movelist * pml, unsigned int cMoves, unsigned int cPip, int anMoves[],
     for (i = 0; i < NUM_OUTPUTS; i++)
         pm->arEvalMove[i] = 0.0f;
 
-    pml->cMoves++;
+    pmh->asNext[pml->cMoves] = pmh->asFirst[h];
+    pmh->asFirst[h] = (unsigned short) ++pml->cMoves;
 
     g_assert(pml->cMoves < MAX_INCOMPLETE_MOVES);
 }
@@ -2846,12 +2873,48 @@ LegalMove(const TanBoard anBoard, int iSrc, int nPips)
     return (nBack <= 5 && (iSrc == nBack || iDest == -1));
 }
 
-static int
-GenerateMovesSub(movelist * pml, int anRoll[], int nMoveDepth,
-                 int iPip, int cPip, const TanBoard anBoard, int anMoves[], int fPartial)
+/* The part of ApplySubMove() that GenerateMovesSub() needs for a move known
+ * to be legal. The move is played on the board itself. */
+
+static inline void
+PlaySubMove(TanBoard anBoard, const int iSrc, const int nRoll, int *pfHit)
 {
-    int i, fUsed = 0;
-    TanBoard anBoardNew;
+    const int iDest = iSrc - nRoll;
+
+    *pfHit = FALSE;
+    anBoard[1][iSrc]--;
+
+    if (iDest >= 0) {
+        if (anBoard[0][23 - iDest]) {
+            anBoard[0][23 - iDest] = 0;
+            anBoard[0][24]++;
+            *pfHit = TRUE;
+        }
+        anBoard[1][iDest]++;
+    }
+}
+
+static inline void
+TakeBackSubMove(TanBoard anBoard, const int iSrc, const int nRoll, const int fHit)
+{
+    const int iDest = iSrc - nRoll;
+
+    if (iDest >= 0) {
+        anBoard[1][iDest]--;
+        if (fHit) {
+            anBoard[0][23 - iDest] = 1;
+            anBoard[0][24]--;
+        }
+    }
+
+    anBoard[1][iSrc]++;
+}
+
+static int
+GenerateMovesSub(movelist * pml, movehash * pmh, int anRoll[], int nMoveDepth,
+                 int iPip, int cPip, TanBoard anBoard, int anMoves[], int fPartial)
+{
+    int i, fUsed = 0, fHit;
 
     if (nMoveDepth > 3 || !anRoll[nMoveDepth])
         return TRUE;
@@ -2863,33 +2926,30 @@ GenerateMovesSub(movelist * pml, int anRoll[], int nMoveDepth,
         anMoves[nMoveDepth * 2] = 24;
         anMoves[nMoveDepth * 2 + 1] = 24 - anRoll[nMoveDepth];
 
-        for (i = 0; i < 25; i++) {
-            anBoardNew[0][i] = anBoard[0][i];
-            anBoardNew[1][i] = anBoard[1][i];
-        }
+        PlaySubMove(anBoard, 24, anRoll[nMoveDepth], &fHit);
 
-        ApplySubMove(anBoardNew, 24, anRoll[nMoveDepth], TRUE);
+        if (GenerateMovesSub(pml, pmh, anRoll, nMoveDepth + 1, 23, cPip +
+                             anRoll[nMoveDepth], anBoard, anMoves, fPartial))
+            SaveMoves(pml, pmh, nMoveDepth + 1, cPip + anRoll[nMoveDepth], anMoves, (ConstTanBoard) anBoard, fPartial);
 
-        if (GenerateMovesSub(pml, anRoll, nMoveDepth + 1, 23, cPip +
-                             anRoll[nMoveDepth], (ConstTanBoard) anBoardNew, anMoves, fPartial))
-            SaveMoves(pml, nMoveDepth + 1, cPip + anRoll[nMoveDepth], anMoves, (ConstTanBoard) anBoardNew, fPartial);
+        TakeBackSubMove(anBoard, 24, anRoll[nMoveDepth], fHit);
 
         return fPartial;
     } else {
         for (i = iPip; i >= 0; i--)
-            if (anBoard[1][i] && LegalMove(anBoard, i, anRoll[nMoveDepth])) {
+            if (anBoard[1][i] && LegalMove((ConstTanBoard) anBoard, i, anRoll[nMoveDepth])) {
                 anMoves[nMoveDepth * 2] = i;
                 anMoves[nMoveDepth * 2 + 1] = i - anRoll[nMoveDepth];
 
-                memcpy(anBoardNew, anBoard, sizeof(anBoardNew));
+                PlaySubMove(anBoard, i, anRoll[nMoveDepth], &fHit);
 
-                ApplySubMove(anBoardNew, i, anRoll[nMoveDepth], TRUE);
-
-                if (GenerateMovesSub(pml, anRoll, nMoveDepth + 1,
+                if (GenerateMovesSub(pml, pmh, anRoll, nMoveDepth + 1,
                                      anRoll[0] == anRoll[1] ? i : 23,
-                                     cPip + anRoll[nMoveDepth], (ConstTanBoard) anBoardNew, anMoves, fPartial))
-                    SaveMoves(pml, nMoveDepth + 1, cPip +
-                              anRoll[nMoveDepth], anMoves, (ConstTanBoard) anBoardNew, fPartial);
+                                     cPip + anRoll[nMoveDepth], anBoard, anMoves, fPartial))
+                    SaveMoves(pml, pmh, nMoveDepth + 1, cPip +
+                              anRoll[nMoveDepth], anMoves, (ConstTanBoard) anBoard, fPartial);
+
+                TakeBackSubMove(anBoard, i, anRoll[nMoveDepth], fHit);
 
                 fUsed = 1;
             }
@@ -2980,6 +3040,12 @@ GenerateMoves(movelist * pml, const TanBoard anBoard, int n0, int n1, int fParti
 {
 
     int anRoll[4], anMoves[8];
+    TanBoard anBoardMove;       /* the moves are played on this, then taken back */
+    movehash mh;
+
+    memcpy(anBoardMove, anBoard, sizeof(anBoardMove));
+    memset(mh.asFirst, 0, sizeof(mh.asFirst));
+
     anRoll[0] = n0;
     anRoll[1] = n1;
 
@@ -2987,12 +3053,12 @@ GenerateMoves(movelist * pml, const TanBoard anBoard, int n0, int n1, int fParti
 
     pml->cMoves = pml->cMaxMoves = pml->cMaxPips = pml->iMoveBest = 0;
     pml->amMoves = MT_Get_aMoves();
-    GenerateMovesSub(pml, anRoll, 0, 23, 0, anBoard, anMoves, fPartial);
+    GenerateMovesSub(pml, &mh, anRoll, 0, 23, 0, anBoardMove, anMoves, fPartial);
 
     if (anRoll[0] != anRoll[1]) {
         swap(anRoll, anRoll + 1);
 
-        GenerateMovesSub(pml, anRoll, 0, 23, 0, anBoard, anMoves, fPartial);
+        GenerateMovesSub(pml, &mh, anRoll, 0, 23, 0, anBoardMove, anMoves, fPartial);
     }
 
     return pml->cMoves;
