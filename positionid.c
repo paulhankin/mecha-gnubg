@@ -42,6 +42,61 @@
 #include <errno.h>
 #include <string.h>
 #include "positionid.h"
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
+#if defined(__SSE2__)
+
+/* Pack the number of chequers on 8 points, 4 bits for each */
+
+static inline unsigned int
+PackPoints(const unsigned int an[8])
+{
+    /* an[0..7] as 16 bits integers, then each pair of them in 8 bits */
+    __m128i v = _mm_packs_epi32(_mm_loadu_si128((const __m128i *) (const void *) an),
+                                _mm_loadu_si128((const __m128i *) (const void *) (an + 4)));
+
+    v = _mm_and_si128(_mm_or_si128(v, _mm_srli_epi32(v, 12)), _mm_set1_epi32(0xff));
+    v = _mm_packs_epi32(v, v);
+
+    return (unsigned int) _mm_cvtsi128_si32(_mm_packus_epi16(v, v));
+}
+
+/* The reverse of it */
+
+static inline void
+UnpackPoints(unsigned int an[8], const unsigned int n)
+{
+    const __m128i zero = _mm_setzero_si128();
+    __m128i v = _mm_cvtsi32_si128((int) n);
+
+    v = _mm_and_si128(_mm_unpacklo_epi8(v, _mm_srli_epi32(v, 4)), _mm_set1_epi8(0x0f));
+    v = _mm_unpacklo_epi8(v, zero);
+
+    _mm_storeu_si128((__m128i *) (void *) an, _mm_unpacklo_epi16(v, zero));
+    _mm_storeu_si128((__m128i *) (void *) (an + 4), _mm_unpackhi_epi16(v, zero));
+}
+
+#else
+
+static inline unsigned int
+PackPoints(const unsigned int an[8])
+{
+    return an[0] + (an[1] << 4) + (an[2] << 8) + (an[3] << 12)
+        + (an[4] << 16) + (an[5] << 20) + (an[6] << 24) + (an[7] << 28);
+}
+
+static inline void
+UnpackPoints(unsigned int an[8], const unsigned int n)
+{
+    unsigned int i;
+
+    for (i = 0; i < 8; i++)
+        an[i] = (n >> (4 * i)) & 0x0f;
+}
+
+#endif
 
 extern void
 PositionKey(const TanBoard anBoard, positionkey * pkey)
@@ -50,14 +105,8 @@ PositionKey(const TanBoard anBoard, positionkey * pkey)
     unsigned int *anpBoard = pkey->data;
 
     for (i = 0, j = 0; i < 3; i++, j += 8) {
-        anpBoard[i] = anBoard[1][j] + (anBoard[1][j + 1] << 4)
-            + (anBoard[1][j + 2] << 8) + (anBoard[1][j + 3] << 12)
-            + (anBoard[1][j + 4] << 16) + (anBoard[1][j + 5] << 20)
-            + (anBoard[1][j + 6] << 24) + (anBoard[1][j + 7] << 28);
-        anpBoard[i + 3] = anBoard[0][j] + (anBoard[0][j + 1] << 4)
-            + (anBoard[0][j + 2] << 8) + (anBoard[0][j + 3] << 12)
-            + (anBoard[0][j + 4] << 16) + (anBoard[0][j + 5] << 20)
-            + (anBoard[0][j + 6] << 24) + (anBoard[0][j + 7] << 28);
+        anpBoard[i] = PackPoints(&anBoard[1][j]);
+        anpBoard[i + 3] = PackPoints(&anBoard[0][j]);
     }
     anpBoard[6] = anBoard[0][24] + (anBoard[1][24] << 4);
 }
@@ -69,23 +118,8 @@ PositionFromKey(TanBoard anBoard, const positionkey * pkey)
     unsigned int const *anpBoard = pkey->data;
 
     for (i = 0, j = 0; i < 3; i++, j += 8) {
-        anBoard[1][j] = anpBoard[i] & 0x0f;
-        anBoard[1][j + 1] = (anpBoard[i] >> 4) & 0x0f;
-        anBoard[1][j + 2] = (anpBoard[i] >> 8) & 0x0f;
-        anBoard[1][j + 3] = (anpBoard[i] >> 12) & 0x0f;
-        anBoard[1][j + 4] = (anpBoard[i] >> 16) & 0x0f;
-        anBoard[1][j + 5] = (anpBoard[i] >> 20) & 0x0f;
-        anBoard[1][j + 6] = (anpBoard[i] >> 24) & 0x0f;
-        anBoard[1][j + 7] = (anpBoard[i] >> 28) & 0x0f;
-
-        anBoard[0][j] = anpBoard[i + 3] & 0x0f;
-        anBoard[0][j + 1] = (anpBoard[i + 3] >> 4) & 0x0f;
-        anBoard[0][j + 2] = (anpBoard[i + 3] >> 8) & 0x0f;
-        anBoard[0][j + 3] = (anpBoard[i + 3] >> 12) & 0x0f;
-        anBoard[0][j + 4] = (anpBoard[i + 3] >> 16) & 0x0f;
-        anBoard[0][j + 5] = (anpBoard[i + 3] >> 20) & 0x0f;
-        anBoard[0][j + 6] = (anpBoard[i + 3] >> 24) & 0x0f;
-        anBoard[0][j + 7] = (anpBoard[i + 3] >> 28) & 0x0f;
+        UnpackPoints(&anBoard[1][j], anpBoard[i]);
+        UnpackPoints(&anBoard[0][j], anpBoard[i + 3]);
     }
     anBoard[0][24] = anpBoard[6] & 0x0f;
     anBoard[1][24] = (anpBoard[6] >> 4) & 0x0f;
@@ -103,23 +137,8 @@ PositionFromKeySwapped(TanBoard anBoard, const positionkey * pkey)
     unsigned int const *anpBoard = pkey->data;
 
     for (i = 0, j = 0; i < 3; i++, j += 8) {
-        anBoard[0][j] = anpBoard[i] & 0x0f;
-        anBoard[0][j + 1] = (anpBoard[i] >> 4) & 0x0f;
-        anBoard[0][j + 2] = (anpBoard[i] >> 8) & 0x0f;
-        anBoard[0][j + 3] = (anpBoard[i] >> 12) & 0x0f;
-        anBoard[0][j + 4] = (anpBoard[i] >> 16) & 0x0f;
-        anBoard[0][j + 5] = (anpBoard[i] >> 20) & 0x0f;
-        anBoard[0][j + 6] = (anpBoard[i] >> 24) & 0x0f;
-        anBoard[0][j + 7] = (anpBoard[i] >> 28) & 0x0f;
-
-        anBoard[1][j] = anpBoard[i + 3] & 0x0f;
-        anBoard[1][j + 1] = (anpBoard[i + 3] >> 4) & 0x0f;
-        anBoard[1][j + 2] = (anpBoard[i + 3] >> 8) & 0x0f;
-        anBoard[1][j + 3] = (anpBoard[i + 3] >> 12) & 0x0f;
-        anBoard[1][j + 4] = (anpBoard[i + 3] >> 16) & 0x0f;
-        anBoard[1][j + 5] = (anpBoard[i + 3] >> 20) & 0x0f;
-        anBoard[1][j + 6] = (anpBoard[i + 3] >> 24) & 0x0f;
-        anBoard[1][j + 7] = (anpBoard[i + 3] >> 28) & 0x0f;
+        UnpackPoints(&anBoard[0][j], anpBoard[i]);
+        UnpackPoints(&anBoard[1][j], anpBoard[i + 3]);
     }
     anBoard[1][24] = anpBoard[6] & 0x0f;
     anBoard[0][24] = (anpBoard[6] >> 4) & 0x0f;
