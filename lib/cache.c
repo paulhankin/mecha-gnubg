@@ -16,7 +16,15 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE 1       /* for madvise() */
+#endif
+
 #include "config.h"
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include <limits.h>
 #include <stdlib.h>
@@ -156,9 +164,55 @@ CacheCreate(evalCache * pc, unsigned int s)
 
     pc->entries = (cacheNode *) (((uintptr_t) pc->p + sizeof(*pc->entries) - 1) & ~(uintptr_t) (sizeof(*pc->entries) - 1));
 
+#if defined(MADV_HUGEPAGE)
+    {
+        /* the entries are read in any order: with large pages, fewer of them
+         * need to have their address looked for. Only whole pages count. */
+        const uintptr_t nPage = (uintptr_t) sysconf(_SC_PAGESIZE);
+        const uintptr_t nFirst = ((uintptr_t) pc->p + nPage - 1) & ~(nPage - 1);
+        const uintptr_t nLast = (uintptr_t) (pc->entries + pc->size / 2) & ~(nPage - 1);
+
+        if (nLast > nFirst)
+            madvise((void *) nFirst, nLast - nFirst, MADV_HUGEPAGE);
+    }
+#endif
+
     CacheFlush(pc);
     return 0;
 }
+
+#if defined(__SIZEOF_INT128__)
+
+/* Two rounds of 64x64 -> 128 bits multiplications, that mix 128 bits at once
+ * (like wyhash, https://github.com/wangyi-fudan/wyhash). The constants are
+ * its own. */
+
+extern cacheHash
+CacheGetHash(const cacheNodeDetail * restrict e)
+{
+    const uint64_t s0 = 0xa0761d6478bd642fu, s1 = 0xe7037ed1a0b428dbu;
+    const uint64_t s2 = 0x8ebc6af09c88c6e3u, s3 = 0x589965cc75374cc3u;
+    const unsigned int *const an = e->key.data;
+    const uint64_t k0 = an[0] | (uint64_t) an[1] << 32, k1 = an[2] | (uint64_t) an[3] << 32;
+    const uint64_t k2 = an[4] | (uint64_t) an[5] << 32, k3 = an[6] | (uint64_t) (unsigned int) e->nEvalContext << 32;
+    __extension__ typedef unsigned __int128 uint128;
+    const uint128 a = (uint128) (k0 ^ s0) * (k1 ^ s1);
+    const uint128 b = (uint128) (k2 ^ s2) * (k3 ^ s3);
+    const uint64_t x = (uint64_t) a + ROTL64((uint64_t) (b >> 64), 23);
+    const uint64_t y = (uint64_t) (a >> 64) ^ (uint64_t) b;
+    const uint128 c = (uint128) (x ^ s2) * (y ^ s0);
+    const uint128 d = (uint128) (x ^ s1) * (y ^ s3);
+    cacheHash h;
+
+    h.nCheck = (uint64_t) c ^ (uint64_t) (c >> 64);
+    h.nNode = (uint64_t) d ^ (uint64_t) (d >> 64);
+    /* 0 is for empty entries */
+    h.nCheck += h.nCheck == 0;
+
+    return h;
+}
+
+#else
 
 /* MurmurHash3 (the 128 bits version for 64 bits processors)
  * https://code.google.com/p/smhasher/wiki/MurmurHash */
@@ -214,6 +268,8 @@ CacheGetHash(const cacheNodeDetail * restrict e)
 
     return h;
 }
+
+#endif
 
 int
 CacheLookup(evalCache * restrict pc, const cacheHash h, float *restrict arOut, float *restrict arCubeful)
