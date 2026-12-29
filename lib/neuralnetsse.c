@@ -23,6 +23,9 @@
 
 #define DEBUG_SSE 0
 
+/* All the nets have as many outputs, see NUM_OUTPUTS in eval.h */
+#define NUM_NN_OUTPUTS 5
+
 #include "simd.h"
 #include "neuralnet.h"
 #include <string.h>
@@ -261,303 +264,171 @@ sigmoid_ps(float_vector xin)
 
 #endif                          // USE_SSE2 or USE_AVX
 
-#if defined(USE_SSE2)
-#define INPUT_ADD() \
-for (j = (cHidden >> LOG2VEC_SIZE); j; j--, pr += VEC_SIZE, prWeight += VEC_SIZE) { \
-    vec0 = _mm_load_ps(pr); \
-    vec1 = _mm_load_ps(prWeight); \
-    sum = _mm_add_ps(vec0, vec1); \
-    _mm_store_ps(pr, sum); \
-}
-#define INPUT_MULTADD() \
-for (j = (cHidden >> LOG2VEC_SIZE); j; j--, pr += VEC_SIZE, prWeight += VEC_SIZE) { \
-    vec0 = _mm_load_ps(pr); \
-    vec1 = _mm_load_ps(prWeight); \
-    vec3 = _mm_mul_ps(vec1, scalevec); \
-    sum = _mm_add_ps(vec0, vec3); \
-    _mm_store_ps(pr, sum); \
-}
-#endif
+/* Short names for the few vector operations used below */
+
 #if defined(USE_AVX)
-#define INPUT_ADD() \
-for (j = (cHidden >> LOG2VEC_SIZE); j; j--, pr += VEC_SIZE, prWeight += VEC_SIZE) { \
-    vec0 = _mm256_load_ps(pr); \
-    vec1 = _mm256_load_ps(prWeight); \
-    sum = _mm256_add_ps(vec0, vec1); \
-    _mm256_store_ps(pr, sum); \
-}
+#define VEC_SET1(x) _mm256_set1_ps(x)
+#define VEC_LOAD(p) _mm256_load_ps(p)
+#define VEC_STORE(p, v) _mm256_store_ps(p, v)
+#define VEC_MUL(a, b) _mm256_mul_ps(a, b)
 #if defined(USE_FMA3)
-#define INPUT_MULTADD() \
-for (j = (cHidden >> LOG2VEC_SIZE); j; j--, pr += VEC_SIZE, prWeight += VEC_SIZE) { \
-    vec0 = _mm256_load_ps(pr); \
-    vec1 = _mm256_load_ps(prWeight); \
-    sum = _mm256_fmadd_ps(vec1, scalevec, vec0); \
-    _mm256_store_ps(pr, sum); \
-}
+#define VEC_MULTADD(a, b, c) _mm256_fmadd_ps(a, b, c)
 #else
-#define INPUT_MULTADD() \
-for (j = (cHidden >> LOG2VEC_SIZE); j; j--, pr += VEC_SIZE, prWeight += VEC_SIZE) { \
-    vec0 = _mm256_load_ps(pr); \
-    vec1 = _mm256_load_ps(prWeight); \
-    vec3 = _mm256_mul_ps(vec1, scalevec); \
-    sum = _mm256_add_ps(vec0, vec3); \
-    _mm256_store_ps(pr, sum); \
-}
+#define VEC_MULTADD(a, b, c) _mm256_add_ps(c, _mm256_mul_ps(a, b))
 #endif
+#elif defined(HAVE_SSE)
+#define VEC_SET1(x) _mm_set1_ps(x)
+#define VEC_LOAD(p) _mm_load_ps(p)
+#define VEC_STORE(p, v) _mm_store_ps(p, v)
+#define VEC_MUL(a, b) _mm_mul_ps(a, b)
+#define VEC_MULTADD(a, b, c) _mm_add_ps(c, _mm_mul_ps(a, b))
+#else
+#define VEC_SET1(x) vdupq_n_f32(x)
+#define VEC_LOAD(p) vld1q_f32(p)
+#define VEC_STORE(p, v) vst1q_f32(p, v)
+#define VEC_MUL(a, b) vmulq_f32(a, b)
+#define VEC_MULTADD(a, b, c) vaddq_f32(c, vmulq_f32(a, b))
 #endif
-#if defined(USE_NEON)
-#define INPUT_ADD() \
-for (j = (cHidden >> LOG2VEC_SIZE); j; j--, pr += VEC_SIZE, prWeight += VEC_SIZE) { \
-    vec0 = vld1q_f32(pr); \
-    vec1 = vld1q_f32(prWeight); \
-    sum = vaddq_f32(vec0, vec1); \
-    vst1q_f32(pr, sum); \
-}
-#define INPUT_MULTADD() \
-for (j = (cHidden >> LOG2VEC_SIZE); j; j--, pr += VEC_SIZE, prWeight += VEC_SIZE) { \
-    vec0 = vld1q_f32(pr); \
-    vec1 = vld1q_f32(prWeight); \
-    vec3 = vmulq_f32(vec1, scalevec); \
-    sum = vaddq_f32(vec0, vec3); \
-    vst1q_f32(pr, sum); \
-}
+
+/* List the inputs that are not zero (typically 1 in 5) in aiInput[],
+ * and return how many there are. */
+
+static inline unsigned int
+NonZeroInputs(const float arInput[], const unsigned int cInput, unsigned int aiInput[])
+{
+    unsigned int i = 0;
+    unsigned int c = 0;
+
+#if defined(HAVE___BUILTIN_CLZ) && (defined(USE_AVX) || defined(HAVE_SSE))
+    for (; i + VEC_SIZE <= cInput; i += VEC_SIZE) {
+#if defined(USE_AVX)
+        unsigned int m = (unsigned int) _mm256_movemask_ps(_mm256_cmp_ps(_mm256_load_ps(arInput + i),
+                                                                         _mm256_setzero_ps(), _CMP_NEQ_UQ));
+#else
+        unsigned int m = (unsigned int) _mm_movemask_ps(_mm_cmpneq_ps(_mm_load_ps(arInput + i), _mm_setzero_ps()));
 #endif
+        for (; m; m &= m - 1)
+            aiInput[c++] = i + (unsigned int) __builtin_ctz(m);
+    }
+#endif
+
+    for (; i < cInput; i++) {
+        aiInput[c] = i;
+        c += (arInput[i] != 0.0f);
+    }
+
+    return c;
+}
+
+/* Calculate the activity of n * VEC_SIZE hidden nodes, starting with
+ * number iHidden. Their running sums stay in registers over all the
+ * inputs, instead of being loaded and stored again for each one.
+ * n is a constant in all the calls, for the inner loops to be unrolled. */
+
+static inline void
+HiddenNodes(const neuralnet * restrict pnn, const float arInput[], const unsigned int aiInput[],
+            const unsigned int cNonZero, float ar[], const unsigned int iHidden, const unsigned int n)
+{
+    const float *const prWeight = pnn->arHiddenWeight + iHidden;
+    const float_vector scalevec = VEC_SET1(-pnn->rBetaHidden);
+    float_vector sum[8];
+    unsigned int i, j;
+
+    for (j = 0; j < n; j++)
+        sum[j] = VEC_LOAD(pnn->arHiddenThreshold + iHidden + j * VEC_SIZE);
+
+    for (i = 0; i < cNonZero; i++) {
+        const float *const pr = prWeight + aiInput[i] * pnn->cHidden;
+        const float_vector input = VEC_SET1(arInput[aiInput[i]]);
+
+        for (j = 0; j < n; j++)
+            sum[j] = VEC_MULTADD(VEC_LOAD(pr + j * VEC_SIZE), input, sum[j]);
+    }
+
+    for (j = 0; j < n; j++)
+        VEC_STORE(ar + iHidden + j * VEC_SIZE, sigmoid_ps(VEC_MUL(sum[j], scalevec)));
+}
+
+/* Add the elements of a vector */
+
+static inline float
+HorizontalSum(float_vector sum)
+{
+#if defined(USE_AVX)
+    SSE_ALIGN(float r[8]);
+
+    sum = _mm256_hadd_ps(sum, sum);
+    sum = _mm256_hadd_ps(sum, sum);
+    _mm256_store_ps(r, sum);
+
+    return r[0] + r[4];
+#elif defined(HAVE_SSE)
+    float r;
+    float_vector vec0 = _mm_shuffle_ps(sum, sum, _MM_SHUFFLE(2, 3, 0, 1));
+    float_vector vec1 = _mm_add_ps(sum, vec0);
+
+    vec0 = _mm_shuffle_ps(vec1, vec1, _MM_SHUFFLE(1, 1, 3, 3));
+    _mm_store_ss(&r, _mm_add_ps(vec1, vec0));
+
+    return r;
+#else
+    float r;
+    float32x2_t vec1 = vpadd_f32(vget_high_f32(sum), vget_low_f32(sum));
+
+    vec1 = vpadd_f32(vec1, vec1);
+    vst1_lane_f32(&r, vec1, 0);
+
+    return r;
+#endif
+}
+
+#define MAX_NN_INPUTS 256
 
 static void
 EvaluateSSE(const neuralnet * restrict pnn, const float arInput[], float ar[], float arOutput[])
 {
     const unsigned int cHidden = pnn->cHidden;
+    unsigned int aiInput[MAX_NN_INPUTS];
+    unsigned int cNonZero;
     unsigned int i, j;
-    float *prWeight;
-#if defined(USE_SSE2) || defined(USE_AVX) || defined(USE_NEON)
-    float *par;
-#if defined(USE_FMA3)
-    float_vector vec0, vec1, scalevec, sum;
-#else
-    float_vector vec0, vec1, vec3, scalevec, sum;
-#endif
-#endif
+    float_vector sum[NUM_NN_OUTPUTS];
+
+    g_assert(pnn->cInput <= MAX_NN_INPUTS && pnn->cOutput == NUM_NN_OUTPUTS);
+
+    cNonZero = NonZeroInputs(arInput, pnn->cInput, aiInput);
 
     /* Calculate activity at hidden nodes */
-    memcpy(ar, pnn->arHiddenThreshold, cHidden * sizeof(float));
+    for (i = 0; i + 8 * VEC_SIZE <= cHidden; i += 8 * VEC_SIZE)
+        HiddenNodes(pnn, arInput, aiInput, cNonZero, ar, i, 8);
 
-    prWeight = pnn->arHiddenWeight;
+    /* The pruning nets are smaller */
+    if (i + 4 * VEC_SIZE <= cHidden) {
+        HiddenNodes(pnn, arInput, aiInput, cNonZero, ar, i, 4);
+        i += 4 * VEC_SIZE;
+    }
+    if (i + 2 * VEC_SIZE <= cHidden) {
+        HiddenNodes(pnn, arInput, aiInput, cNonZero, ar, i, 2);
+        i += 2 * VEC_SIZE;
+    }
+    if (i + VEC_SIZE <= cHidden)
+        HiddenNodes(pnn, arInput, aiInput, cNonZero, ar, i, 1);
 
-    if (pnn->cInput != 214) {   /* everything but the racing net */
-        for (i = 0; i < 200;) { /* base inputs */
-            float ari = arInput[i++];
+    /* Calculate activity at output nodes, all of them in the same pass
+     * over the hidden nodes: each addition has to wait for the previous
+     * one in the same sum, but not for those in the others. */
+    for (j = 0; j < NUM_NN_OUTPUTS; j++)
+        sum[j] = VEC_SET1(0.0f);
 
-            /* 3 binaries, 1 float */
+    for (i = 0; i + VEC_SIZE <= cHidden; i += VEC_SIZE) {
+        const float_vector hidden = VEC_LOAD(ar + i);
 
-            if (likely(ari == 0.0f))
-                prWeight += cHidden;
-            else {
-                float *pr = ar;
-                INPUT_ADD();
-            }
-
-            ari = arInput[i++];
-
-            if (likely(ari == 0.0f))
-                prWeight += cHidden;
-            else {
-                float *pr = ar;
-                INPUT_ADD();
-            }
-
-            ari = arInput[i++];
-
-            if (likely(ari == 0.0f)) {
-                prWeight += cHidden;
-                /* If 3rd element is 0, so is 4th. Skip it */
-                prWeight += cHidden;
-                i++;
-                continue;
-            } else {
-                float *pr = ar;
-                INPUT_ADD();
-            }
-
-            ari = arInput[i++];
-
-            if (likely(ari == 0.0f))
-                prWeight += cHidden;
-            else {
-                float *pr = ar;
-
-#if defined(USE_FMA3)
-                scalevec = _mm256_set1_ps(ari);
-                INPUT_MULTADD();
-#elif defined(USE_NEON)
-                scalevec = vdupq_n_f32(ari);
-                INPUT_MULTADD();
-#else
-                if (unlikely(ari == 1.0f)) {
-                    INPUT_ADD();
-                } else {
-#if defined(USE_AVX)
-                    scalevec = _mm256_set1_ps(ari);
-#elif defined(HAVE_SSE)
-                    scalevec = _mm_set1_ps(ari);
-#endif
-                    INPUT_MULTADD();
-                }
-#endif
-            }                   /* base inputs are done */
-        }
-
-        if (pnn->cInput == 250) /* Pruning nets are over, contact/crashed still have 2 * 25 floats */
-            for (i = 200; i < 250; i++) {
-                float const ari = arInput[i];
-
-                if (unlikely(ari == 0.0f))
-                    prWeight += cHidden;
-                else {
-                    float *pr = ar;
-
-#if defined(USE_AVX)
-                    scalevec = _mm256_set1_ps(ari);
-#elif defined(HAVE_SSE)
-                    scalevec = _mm_set1_ps(ari);
-#else
-                    scalevec = vdupq_n_f32(ari);
-#endif
-                    INPUT_MULTADD();
-                }
-            }
+        for (j = 0; j < NUM_NN_OUTPUTS; j++)
+            sum[j] = VEC_MULTADD(hidden, VEC_LOAD(pnn->arOutputWeight + j * cHidden + i), sum[j]);
     }
 
-    else                        /* racing net */
-        for (i = 0; i < pnn->cInput; i++) {
-            float const ari = arInput[i];
+    for (j = 0; j < NUM_NN_OUTPUTS; j++)
+        arOutput[j] = sigmoid(-pnn->rBetaOutput * (HorizontalSum(sum[j]) + pnn->arOutputThreshold[j]));
 
-            if (likely(ari == 0.0f))
-                prWeight += cHidden;
-            else {
-                float *pr = ar;
-#if defined(USE_FMA3)
-                scalevec = _mm256_set1_ps(ari);
-                INPUT_MULTADD();
-#elif defined(USE_NEON)
-                scalevec = vdupq_n_f32(ari);
-                INPUT_MULTADD();
-#else
-                if (likely(ari == 1.0f)) {
-                    INPUT_ADD();
-                } else {
-#if defined(USE_AVX)
-                    scalevec = _mm256_set1_ps(ari);
-#elif defined(HAVE_SSE)
-                    scalevec = _mm_set1_ps(ari);
-#endif
-                    INPUT_MULTADD();
-                }
-#endif
-            }
-        }
-
-#if defined(USE_SSE2) || defined(USE_AVX) || defined(USE_NEON)
-#if defined(USE_AVX)
-    scalevec = _mm256_set1_ps(-pnn->rBetaHidden);
-#elif defined(HAVE_SSE)
-    scalevec = _mm_set1_ps(-pnn->rBetaHidden);
-#else
-    scalevec = vdupq_n_f32(-pnn->rBetaHidden);
-#endif
-
-    for (par = ar, i = (cHidden >> LOG2VEC_SIZE); i; i--, par += VEC_SIZE) {
-#if defined(USE_AVX)
-        float_vector vec = _mm256_load_ps(par);
-        vec = _mm256_mul_ps(vec, scalevec);
-        vec = sigmoid_ps(vec);
-        _mm256_store_ps(par, vec);
-#elif defined(HAVE_SSE)
-        float_vector vec = _mm_load_ps(par);
-        vec = _mm_mul_ps(vec, scalevec);
-        vec = sigmoid_ps(vec);
-        _mm_store_ps(par, vec);
-#else
-        float_vector vec = vld1q_f32(par);
-        vec = vmulq_f32(vec, scalevec);
-        vec = sigmoid_ps(vec);
-        vst1q_f32(par, vec);
-#endif
-    }
-#else
-    for (i = 0; i < cHidden; i++)
-        ar[i] = sigmoid(-pnn->rBetaHidden * ar[i]);
-#endif
-
-    /* Calculate activity at output nodes */
-    prWeight = pnn->arOutputWeight;
-
-    for (i = 0; i < pnn->cOutput; i++) {
-
-#if defined(USE_AVX)
-        SSE_ALIGN(float r[8]);
-#else
-        float r;
-#endif
-        float *pr = ar;
-#if defined(USE_AVX)
-        sum = _mm256_setzero_ps();
-#elif defined(HAVE_SSE)
-        sum = _mm_setzero_ps();
-#else
-        sum = vdupq_n_f32(0.0f);
-#endif
-        for (j = (cHidden >> LOG2VEC_SIZE); j; j--, prWeight += VEC_SIZE, pr += VEC_SIZE) {
-#if defined(USE_AVX)
-            vec0 = _mm256_load_ps(pr);  /* Eight floats into vec0 */
-            vec1 = _mm256_load_ps(prWeight);    /* Eight weights into vec1 */
-#if defined(USE_FMA3)
-            sum = _mm256_fmadd_ps(vec0, vec1, sum);
-#else
-            vec3 = _mm256_mul_ps(vec0, vec1);   /* Multiply */
-            sum = _mm256_add_ps(sum, vec3);     /* Add */
-#endif
-#elif defined(HAVE_SSE)
-            vec0 = _mm_load_ps(pr);     /* Four floats into vec0 */
-            vec1 = _mm_load_ps(prWeight);       /* Four weights into vec1 */
-            vec3 = _mm_mul_ps(vec0, vec1);      /* Multiply */
-            sum = _mm_add_ps(sum, vec3);        /* Add */
-#else
-            vec0 = vld1q_f32(pr);     /* Four floats into vec0 */
-            vec1 = vld1q_f32(prWeight);       /* Four weights into vec1 */
-            vec3 = vmulq_f32(vec0, vec1);      /* Multiply */
-            sum = vaddq_f32(sum, vec3);        /* Add */
-#endif
-        }
-
-#if defined(USE_AVX)
-        vec0 = _mm256_hadd_ps(sum, sum);
-        vec1 = _mm256_hadd_ps(vec0, vec0);
-        _mm256_store_ps(r, vec1);
-
-        arOutput[i] = sigmoid(-pnn->rBetaOutput * (r[0] + r[4] + pnn->arOutputThreshold[i]));
-#elif defined(HAVE_SSE)
-        vec0 = _mm_shuffle_ps(sum, sum, _MM_SHUFFLE(2, 3, 0, 1));
-        vec1 = _mm_add_ps(sum, vec0);
-        vec0 = _mm_shuffle_ps(vec1, vec1, _MM_SHUFFLE(1, 1, 3, 3));
-        sum = _mm_add_ps(vec1, vec0);
-        _mm_store_ss(&r, sum);
-
-        arOutput[i] = sigmoid(-pnn->rBetaOutput * (r + pnn->arOutputThreshold[i]));
-
-#else
-        {
-            float32x2_t vec0_h, vec0_l, vec1;
-
-            vec0_h = vget_high_f32(sum);
-            vec0_l = vget_low_f32(sum);
-            vec1 = vpadd_f32(vec0_h, vec0_l);
-            vec1 = vpadd_f32(vec1, vec1);
-            vst1_lane_f32(&r, vec1, 0);
-
-            arOutput[i] = sigmoid(-pnn->rBetaOutput * (r + pnn->arOutputThreshold[i]));
-        }
-#endif
-    }
 #if defined(USE_AVX)
     _mm256_zeroupper();
 #endif
