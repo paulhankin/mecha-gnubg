@@ -2155,6 +2155,7 @@ EvalKey(const evalcontext * pec, const int nPlies, const cubeinfo * pci, int fCu
      * Bit 25   : fCrawford
      * Bit 26   : fJacoby
      * Bit 27   : fBeavers
+     * Bit 28   : cube efficiency for 2-ply and above
      */
 
     iKey = (nPlies | (pec->fCubeful << 4) | (pci->fMove << 5));
@@ -2176,6 +2177,11 @@ EvalKey(const evalcontext * pec, const int nPlies, const cubeinfo * pci, int fCu
             iKey ^=
                 ((pci->fCubeOwner < 0 ? 2 :
                   pci->fCubeOwner == pci->fMove) << 23) ^ (pci->fJacoby << 26) ^ (pci->fBeavers << 27);
+
+        /* EvalEfficiency() depends on the plies of the whole evaluation, not
+         * on the nPlies left. */
+        if (pec->fCubeful || fCubefulEquity)
+            iKey ^= (pec->nPlies >= 2) << 28;
 
         if (fCubefulEquity)
             iKey ^= 0x6a47b47e;
