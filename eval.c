@@ -35,6 +35,9 @@
 #include "multithread.h"
 #include "util.h"
 #include "lib/simd.h"
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 
 typedef void (*classstatusfunc) (char *szOutput);
 typedef int (*cfunc) (const void *, const void *);
@@ -231,7 +234,7 @@ static int FindBestMovePlied(int anMove[8], int nDice0, int nDice1,
 static int anEscapes[0x1000];
 static int anEscapes1[0x1000];
 
-static int anPoint[16] = { 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+static int anEnterLoss[2][64];
 
 neuralnet nnContact, nnRace, nnCrashed;
 
@@ -392,6 +395,31 @@ msb32(int n)
 }
 #endif
 
+/* the lowest bit set in n, which may not be 0 */
+
+static inline int
+lsb32(unsigned int n)
+{
+#ifdef HAVE___BUILTIN_CLZ
+    return __builtin_ctz(n);
+#else
+    return msb32((int) (n & (0u - n)));
+#endif
+}
+
+/* the number of bits set in m; there are few of them */
+
+static inline int
+CountPoints(unsigned int m)
+{
+    int n = 0;
+
+    for (; m; m &= m - 1)
+        n++;
+
+    return n;
+}
+
 static void
 ComputeTable0(void)
 {
@@ -409,18 +437,60 @@ ComputeTable0(void)
     }
 }
 
-static int
-Escapes(const unsigned int anBoard[25], int n)
+/* Bit i of these is set if there is, respectively, at least one chequer
+ * and at least two chequers on point i */
+
+typedef struct {
+    unsigned int occupied;
+    unsigned int made;
+} pointmasks;
+
+static inline void
+GetPointMasks(const unsigned int anBoard[25], pointmasks * ppm)
 {
+    unsigned int occupied = 0, made = 0;
+    int i = 0;
 
-    int i, af = 0, m;
+#if defined(__SSE2__)
+    for (; i < 24; i += 8) {
+        const __m128i v = _mm_packs_epi32(_mm_loadu_si128((const __m128i *) (const void *) (anBoard + i)),
+                                          _mm_loadu_si128((const __m128i *) (const void *) (anBoard + i + 4)));
+        /* 8 bits for occupied, then 8 bits for made */
+        const unsigned int m =
+            (unsigned int) _mm_movemask_epi8(_mm_packs_epi16(_mm_cmpgt_epi16(v, _mm_setzero_si128()),
+                                                             _mm_cmpgt_epi16(v, _mm_set1_epi16(1))));
 
-    m = (n < 12) ? n : 12;
+        occupied |= (m & 0xff) << i;
+        made |= (m >> 8) << i;
+    }
+#endif
 
-    for (i = 0; i < m; i++)
-        af |= (anPoint[anBoard[24 + i - n]] << i);
+    for (; i < 25; i++) {
+        occupied |= (unsigned int) (anBoard[i] > 0) << i;
+        made |= (unsigned int) (anBoard[i] > 1) << i;
+    }
 
-    return anEscapes[af];
+    ppm->occupied = occupied;
+    ppm->made = made;
+}
+
+/* The (up to) 12 points in front of an opposing chequer on their point n,
+ * as an index into anEscapes[] and anEscapes1[]. The bits of "made" are the
+ * points where the side that blocks it has two chequers or more. */
+
+static inline unsigned int
+EscapesIndex(const unsigned int made, const int n)
+{
+    if (n <= 0)
+        return 0;
+
+    return (made >> (24 - n)) & ((n < 12) ? (1u << n) - 1 : 0xfff);
+}
+
+static inline int
+Escapes(const unsigned int made, const int n)
+{
+    return anEscapes[EscapesIndex(made, n)];
 }
 
 static void
@@ -450,26 +520,61 @@ ComputeTable1(void)
     }
 }
 
-static int
-Escapes1(const unsigned int anBoard[25], int n)
+static inline int
+Escapes1(const unsigned int made, const int n)
 {
-
-    int i, af = 0, m;
-
-    m = (n < 12) ? n : 12;
-
-    for (i = 0; i < m; i++)
-        af |= (anPoint[anBoard[24 + i - n]] << i);
-
-    return anEscapes1[af];
+    return anEscapes1[EscapesIndex(made, n)];
 }
 
+/* anEnterLoss[two][made]: pips lost when entering against the points made
+ * in the opponent's home board, summed over the 36 rolls. "two" is whether
+ * there is more than one chequer on the bar. */
+
+static void
+ComputeEnterLoss(void)
+{
+    int two, made, i, j;
+
+    for (two = 0; two < 2; two++)
+        for (made = 0; made < 64; made++) {
+            int loss = 0;
+
+            for (i = 0; i < 6; ++i) {
+                if (made & (1 << i)) {
+                    /* any double loses */
+
+                    loss += 4 * (i + 1);
+
+                    for (j = i + 1; j < 6; ++j) {
+                        if (made & (1 << j)) {
+                            loss += 2 * (i + j + 2);
+                        } else {
+                            if (two) {
+                                loss += 2 * (i + 1);
+                            }
+                        }
+                    }
+                } else {
+                    if (two) {
+                        for (j = i + 1; j < 6; ++j) {
+                            if (made & (1 << j)) {
+                                loss += 2 * (j + 1);
+                            }
+                        }
+                    }
+                }
+            }
+
+            anEnterLoss[two][made] = loss;
+        }
+}
 
 static void
 ComputeTable(void)
 {
     ComputeTable0();
     ComputeTable1();
+    ComputeEnterLoss();
 }
 
 static void
@@ -742,9 +847,16 @@ EvalInitialise(char *szWeights, char *szWeightsBinary, int fNoBearoff, void (*pf
 /* Calculates inputs for any contact position, for one player only. */
 
 static void
-CalculateHalfInputs(const unsigned int anBoard[25], const unsigned int anBoardOpp[25], float afInput[])
+CalculateHalfInputs(const unsigned int anBoard[25], const unsigned int anBoardOpp[25],
+                    const pointmasks * ppm, const pointmasks * ppmOpp, float afInput[])
 {
     int i, j, k, l, nOppBack, n, aHit[39], nBoard;
+    unsigned int m;
+    guint64 mHit = 0;           /* bit r is set if aHit[r] is not 0 */
+
+    /* the points with chequers, and those with at least two */
+    const unsigned int occupied = ppm->occupied, made = ppm->made;
+    const unsigned int occupiedOpp = ppmOpp->occupied, madeOpp = ppmOpp->made;
 
     /* aanCombination[n] -
      * How many ways to hit from a distance of n pips.
@@ -868,6 +980,30 @@ CalculateHalfInputs(const unsigned int anBoard[25], const unsigned int anBoardOp
         {10, 13, 30, -1}        /* 65 */
     };
 
+    /* anWayPoints[n] - the intermediate points of aIntermediate[n], as bits */
+
+    static const unsigned int anWayPoints[39] = {
+        0x00000, 0x00000, 0x00002, 0x00000, 0x00006, 0x00006,
+        0x00000, 0x0000a, 0x00004, 0x0000e, 0x00000, 0x00012,
+        0x0000c, 0x00000, 0x00022, 0x00014, 0x00008, 0x00014,
+        0x00042, 0x00024, 0x00018, 0x00044, 0x00028, 0x00010,
+        0x00054, 0x00048, 0x00030, 0x00048, 0x00050, 0x00020,
+        0x00060, 0x00040, 0x00110, 0x00248, 0x00420, 0x01110,
+        0x01040, 0x08420, 0x41040
+    };
+
+    /* amRoll[n] - the entries of aaRoll[n], as bits */
+
+    static const guint64 amRoll[21] = {
+        G_GUINT64_CONSTANT(0x0000000225), G_GUINT64_CONSTANT(0x0001020102), G_GUINT64_CONSTANT(0x0208010008),
+        G_GUINT64_CONSTANT(0x0900800040), G_GUINT64_CONSTANT(0x2420000400), G_GUINT64_CONSTANT(0x5080002000),
+        G_GUINT64_CONSTANT(0x0000000013), G_GUINT64_CONSTANT(0x0000000089), G_GUINT64_CONSTANT(0x000000100a),
+        G_GUINT64_CONSTANT(0x0000000841), G_GUINT64_CONSTANT(0x0000008042), G_GUINT64_CONSTANT(0x0000100048),
+        G_GUINT64_CONSTANT(0x0000004401), G_GUINT64_CONSTANT(0x0000080402), G_GUINT64_CONSTANT(0x0000400408),
+        G_GUINT64_CONSTANT(0x0004000440), G_GUINT64_CONSTANT(0x0000042001), G_GUINT64_CONSTANT(0x0000202002),
+        G_GUINT64_CONSTANT(0x0002002008), G_GUINT64_CONSTANT(0x0010002040), G_GUINT64_CONSTANT(0x0040002400)
+    };
+
     /* One roll stat */
 
     struct {
@@ -878,65 +1014,61 @@ CalculateHalfInputs(const unsigned int anBoard[25], const unsigned int anBoardOp
         int nPips;
     } aRoll[21];
 
+    nOppBack = 23 - (occupiedOpp ? msb32((int) occupiedOpp) : -1);
+
     {
         int np = 0;
 
-        for (nOppBack = 24; nOppBack >= 0; --nOppBack) {
-            if (anBoardOpp[nOppBack]) {
-                break;
-            }
+        for (m = occupied & ~((1u << (nOppBack + 1)) - 1); m; m &= m - 1) {
+            i = lsb32(m);
+            np += (i + 1 - nOppBack) * (int) anBoard[i];
         }
-
-        nOppBack = 23 - nOppBack;
-
-        for (i = nOppBack + 1; i < 25; i++)
-            if (anBoard[i])
-                np += (i + 1 - nOppBack) * anBoard[i];
 
         afInput[I_BREAK_CONTACT] = (float) np / (15 + 152.0f);
     }
     {
         unsigned int p = 0;
 
-        for (i = 0; i < nOppBack; i++) {
-            if (anBoard[i])
-                p += (i + 1) * anBoard[i];
-        }
+        if (nOppBack > 0)
+            for (m = occupied & ((1u << nOppBack) - 1); m; m &= m - 1) {
+                i = lsb32(m);
+                p += (unsigned int) (i + 1) * anBoard[i];
+            }
 
         afInput[I_FREEPIP] = (float) p / 100.0f;
     }
 
     {
-        int t = 0;
-        int no = 0;
+        int t = 24 * (int) anBoard[24];
+        int no = (int) anBoard[24];
 
-        int m = (nOppBack >= 11) ? nOppBack : 11;
+        /* the points behind the opponent's last chequer, or our 12 point */
+        const unsigned int behind = ~((2u << ((nOppBack >= 11) ? nOppBack : 11)) - 1);
 
-        t += 24 * anBoard[24];
-        no += anBoard[24];
-
-        for (i = 23; i > m; --i) {
-            if (unlikely(anBoard[i] && anBoard[i] != 2)) {
-                int ns = ((anBoard[i] > 2) ? (anBoard[i] - 2) : 1);
+        for (m = occupied & behind & 0xffffff; m; m &= m - 1) {
+            i = lsb32(m);
+            if (unlikely(anBoard[i] != 2)) {
+                int ns = ((anBoard[i] > 2) ? ((int) anBoard[i] - 2) : 1);
                 no += ns;
                 t += i * ns;
             }
         }
 
-        for (; i >= 6; --i) {
-            if (anBoard[i]) {
-                int nc = anBoard[i];
-                no += nc;
-                t += i * nc;
-            }
+        for (m = occupied & ~behind & 0xffffc0; m; m &= m - 1) {
+            int nc;
+
+            i = lsb32(m);
+            nc = (int) anBoard[i];
+            no += nc;
+            t += i * nc;
         }
 
         for (i = 5; i >= 0; --i) {
             if (anBoard[i] > 2) {
-                t += i * (anBoard[i] - 2);
-                no += (anBoard[i] - 2);
+                t += i * ((int) anBoard[i] - 2);
+                no += ((int) anBoard[i] - 2);
             } else if (anBoard[i] < 2) {
-                int nm = (2 - anBoard[i]);
+                int nm = (2 - (int) anBoard[i]);
 
                 if (no >= nm) {
                     t -= i * nm;
@@ -950,113 +1082,103 @@ CalculateHalfInputs(const unsigned int anBoard[25], const unsigned int anBoardOp
 
     /* Back chequer */
 
-    {
-        int nBack;
+    afInput[I_BACK_CHEQUER] = (float) (occupied ? msb32((int) occupied) : -1) / 24.0f;
 
-        for (nBack = 24; nBack >= 0; --nBack) {
-            if (anBoard[nBack]) {
-                break;
-            }
-        }
+    /* Back anchor */
 
-        afInput[I_BACK_CHEQUER] = (float) nBack / 24.0f;
+    m = made & 0xffffff;
+    afInput[I_BACK_ANCHOR] = (float) (m ? msb32((int) m) : -1) / 24.0f;
 
-        /* Back anchor */
+    /* Forward anchor: the most advanced one in the opponent's home board, or
+     * else the furthest back in their outfield */
 
-        for (i = ((nBack == 24) ? 23 : nBack); i >= 0; --i) {
-            if (anBoard[i] >= 2) {
-                break;
-            }
-        }
-
-        afInput[I_BACK_ANCHOR] = (float) i / 24.0f;
-
-        /* Forward anchor */
-
+    if ((m = made & 0xfc0000))
+        n = 24 - lsb32(m);
+    else if ((m = made & 0x03f000))
+        n = 24 - msb32((int) m);
+    else
         n = 0;
-        for (j = 18; j <= i; ++j) {
-            if (anBoard[j] >= 2) {
-                n = 24 - j;
-                break;
-            }
-        }
 
-        if (n == 0) {
-            for (j = 17; j >= 12; --j) {
-                if (anBoard[j] >= 2) {
-                    n = 24 - j;
-                    break;
-                }
-            }
-        }
-
-        afInput[I_FORWARD_ANCHOR] = n == 0 ? 2.0f : (float) n / 6.0f;
-    }
-
+    afInput[I_FORWARD_ANCHOR] = n == 0 ? 2.0f : (float) n / 6.0f;
 
     /* Piploss */
 
-    nBoard = 0;
-    for (i = 0; i < 6; i++)
-        if (anBoard[i] >= 2)
-            nBoard++;
+    nBoard = CountPoints(made & 0x3f);
 
     memset(aHit, 0, sizeof(aHit));
 
-    /* for every point we'd consider hitting a blot on, */
+    /* blots on the points we'd consider hitting on */
 
-    for (i = (nBoard > 2) ? 23 : 21; i >= 0; i--)
-        /* if there's a blot there, then */
+    if ((m = occupiedOpp & ~madeOpp & ((nBoard > 2) ? 0xffffff : 0x3fffff))) {
+        unsigned int hitters = occupied;
+        unsigned int blockedOpp = 0;
 
-        if (unlikely(anBoardOpp[i] == 1))
-            /* for every point beyond */
+        /* don't break inner points to hit */
 
-            for (j = 24 - i; j < 25; j++)
-                /* if we have a hitter and are willing to hit */
+        for (i = 0; i < 6; i++)
+            if (anBoard[i] == 2)
+                hitters &= ~(1u << i);
 
-                if (anBoard[j] && !(j < 6 && anBoard[j] == 2))
-                    /* for every roll that can hit from that point */
+        /* the points blocked by the opponent, in reverse order */
 
-                    for (n = 0; n < 5; n++) {
-                        if (aanCombination[j - 24 + i][n] == -1)
-                            break;
+        {
+            unsigned int mb;
 
-                        /* find the intermediate points required to play */
+            for (mb = madeOpp; mb; mb &= mb - 1)
+                blockedOpp |= 1u << (24 - lsb32(mb));
+        }
 
-                        pi = aIntermediate + aanCombination[j - 24 + i][n];
+        for (; m; m &= m - 1) {
+            unsigned int mj;
+            unsigned int blocked;
 
-                        if (pi->fAll) {
-                            /* if nFaces is 1, there are no intermediate points */
+            i = lsb32(m);
 
-                            if (pi->nFaces > 1) {
-                                /* all the intermediate points are required */
+            /* bit k is whether the point k pips before the blot is blocked */
 
-                                for (k = 0; k < 3 && pi->anIntermediate[k] > 0; k++)
-                                    if (anBoardOpp[i - pi->anIntermediate[k]] > 1)
-                                        /* point is blocked; look for other hits */
-                                        goto cannot_hit;
-                            }
-                        } else {
-                            /* either of two points are required */
+            blocked = blockedOpp >> (24 - i);
 
-                            if (anBoardOpp[i - pi->anIntermediate[0]] > 1 && anBoardOpp[i - pi->anIntermediate[1]] > 1) {
-                                /* both are blocked; look for other hits */
-                                goto cannot_hit;
-                            }
-                        }
+            /* for every hitter beyond */
 
-                        /* enter this shot as available */
+            for (mj = hitters & ~((1u << (24 - i)) - 1); mj; mj &= mj - 1) {
+                j = lsb32(mj);
 
-                        aHit[aanCombination[j - 24 + i][n]] |= 1 << j;
-                    cannot_hit:;
-                    }
+                /* for every roll that can hit from that point */
+
+                for (n = 0; n < 5; n++) {
+                    const int r = aanCombination[j - 24 + i][n];
+
+                    if (r == -1)
+                        break;
+
+                    /* if all the intermediate points are required,
+                     * none may be blocked; if either of two is required,
+                     * they may not both be */
+
+                    if (aIntermediate[r].fAll ? (blocked & anWayPoints[r]) != 0 :
+                        (blocked & anWayPoints[r]) == anWayPoints[r])
+                        continue;
+
+                    /* enter this shot as available */
+
+                    aHit[r] |= 1 << j;
+                    mHit |= (guint64) 1 << r;
+                }
+            }
+        }
+    }
 
     memset(aRoll, 0, sizeof(aRoll));
 
-    if (!anBoard[24]) {
+    if (!mHit) {
+        /* no shots, nothing to add to aRoll */
+    } else if (!anBoard[24]) {
         /* we're not on the bar; for each roll, */
 
         for (i = 0; i < 21; i++) {
+            if (!(mHit & amRoll[i]))
+                continue;
+
             n = -1;             /* (hitter used) */
 
             /* for each way that roll hits, */
@@ -1118,6 +1240,9 @@ CalculateHalfInputs(const unsigned int anBoard[25], const unsigned int anBoardOp
         /* we have one on the bar; for each roll, */
 
         for (i = 0; i < 21; i++) {
+            if (!(mHit & amRoll[i]))
+                continue;
+
             n = 0;              /* (free to use either die to enter) */
 
             for (j = 0; j < 4; j++) {
@@ -1255,12 +1380,12 @@ CalculateHalfInputs(const unsigned int anBoard[25], const unsigned int anBoardOp
         afInput[I_P2] = (float) n2 / 36.0f;
     }
 
-    afInput[I_BACKESCAPES] = (float) Escapes(anBoard, 23 - nOppBack) / 36.0f;
+    afInput[I_BACKESCAPES] = (float) Escapes(made, 23 - nOppBack) / 36.0f;
 
-    afInput[I_BACKRESCAPES] = (float) Escapes1(anBoard, 23 - nOppBack) / 36.0f;
+    afInput[I_BACKRESCAPES] = (float) Escapes1(made, 23 - nOppBack) / 36.0f;
 
     for (n = 36, i = 15; i < 24 - nOppBack; i++)
-        if ((j = Escapes(anBoard, i)) < n)
+        if ((j = Escapes(made, i)) < n)
             n = j;
 
     afInput[I_ACONTAIN] = (float) (36 - n) / 36.0f;
@@ -1273,41 +1398,43 @@ CalculateHalfInputs(const unsigned int anBoard[25], const unsigned int anBoardOp
     }
 
     for (; i < 24; i++)
-        if ((j = Escapes(anBoard, i)) < n)
+        if ((j = Escapes(made, i)) < n)
             n = j;
 
 
     afInput[I_CONTAIN] = (float) (36 - n) / 36.0f;
     afInput[I_CONTAIN2] = afInput[I_CONTAIN] * afInput[I_CONTAIN];
 
-    for (n = 0, i = 6; i < 25; i++)
-        if (anBoard[i])
-            n += (i - 5) * anBoard[i] * Escapes(anBoardOpp, i);
+    for (n = 0, m = occupied & ~0x3fu; m; m &= m - 1) {
+        i = lsb32(m);
+        n += (i - 5) * (int) anBoard[i] * Escapes(madeOpp, i);
+    }
 
     afInput[I_MOBILITY] = (float) n / 3600.0f;
 
     j = 0;
     n = 0;
-    for (i = 0; i < 25; i++) {
-        int ni = anBoard[i];
+    for (m = occupied; m; m &= m - 1) {
+        int ni;
 
-        if (ni) {
-            j += ni;
-            n += i * ni;
-        }
+        i = lsb32(m);
+        ni = (int) anBoard[i];
+        j += ni;
+        n += i * ni;
     }
 
 // cppcheck-suppress zerodiv
     n = (n + j - 1) / j;
 
     j = 0;
-    for (k = 0, i = n + 1; i < 25; i++) {
-        int ni = anBoard[i];
+    k = 0;
+    for (m = occupied & ~((2u << n) - 1); m; m &= m - 1) {
+        int ni;
 
-        if (ni) {
-            j += ni;
-            k += ni * (i - n) * (i - n);
-        }
+        i = lsb32(m);
+        ni = (int) anBoard[i];
+        j += ni;
+        k += ni * (i - n) * (i - n);
     }
 
     if (j) {
@@ -1316,73 +1443,29 @@ CalculateHalfInputs(const unsigned int anBoard[25], const unsigned int anBoardOp
 
     afInput[I_MOMENT2] = (float) k / 400.0f;
 
-    if (anBoard[24] > 0) {
-        int loss = 0;
-        int two = anBoard[24] > 1;
-
-        for (i = 0; i < 6; ++i) {
-            if (anBoardOpp[i] > 1) {
-                /* any double loses */
-
-                loss += 4 * (i + 1);
-
-                for (j = i + 1; j < 6; ++j) {
-                    if (anBoardOpp[j] > 1) {
-                        loss += 2 * (i + j + 2);
-                    } else {
-                        if (two) {
-                            loss += 2 * (i + 1);
-                        }
-                    }
-                }
-            } else {
-                if (two) {
-                    for (j = i + 1; j < 6; ++j) {
-                        if (anBoardOpp[j] > 1) {
-                            loss += 2 * (j + 1);
-                        }
-                    }
-                }
-            }
-        }
-
-        afInput[I_ENTER] = (float) loss / (36.0f * (49.0f / 6.0f));
-    } else {
+    if (anBoard[24] > 0)
+        afInput[I_ENTER] = (float) anEnterLoss[anBoard[24] > 1][madeOpp & 0x3f] / (36.0f * (49.0f / 6.0f));
+    else
         afInput[I_ENTER] = 0.0f;
-    }
 
-    n = 0;
-    for (i = 0; i < 6; i++) {
-        n += anBoardOpp[i] > 1;
-    }
+    n = CountPoints(madeOpp & 0x3f);
 
     afInput[I_ENTER2] = (float) (36 - (n - 6) * (n - 6)) / 36.0f;
 
-    {
-        int pa = -1;
+    if ((m = made & 0xfffffe)) {
+        /* our rearmost point but for the bar and the ace point */
+        const int pa = msb32((int) m);
         int w = 0;
         int tot = 0;
-        int np;
 
-        for (np = 23; np > 0; --np) {
-            if (unlikely(anBoard[np] >= 2)) {
-                if (pa == -1) {
-                    pa = np;
-                    continue;
-                }
+        static const int ac[23] = { 11, 11, 11, 11, 11, 11, 11,
+            6, 5, 4, 3, 2,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+        };
 
-                {
-                    int d = pa - np;
-
-                    static const int ac[23] = { 11, 11, 11, 11, 11, 11, 11,
-                        6, 5, 4, 3, 2,
-                        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-                    };
-
-                    w += ac[d] * anBoard[pa];
-                    tot += anBoard[pa];
-                }
-            }
+        for (m &= ~(1u << pa); m; m &= m - 1) {
+            w += ac[pa - lsb32(m)] * (int) anBoard[pa];
+            tot += (int) anBoard[pa];
         }
 
         if (tot) {
@@ -1390,16 +1473,11 @@ CalculateHalfInputs(const unsigned int anBoard[25], const unsigned int anBoardOp
         } else {
             afInput[I_BACKBONE] = 0.0f;
         }
-    }
+    } else
+        afInput[I_BACKBONE] = 0.0f;
 
     {
-        unsigned int nAc = 0;
-
-        for (i = 18; i < 24; ++i) {
-            if (anBoard[i] > 1) {
-                ++nAc;
-            }
-        }
+        const int nAc = CountPoints(made & 0xfc0000);
 
         afInput[I_BACKG] = 0.0f;
         afInput[I_BACKG1] = 0.0f;
@@ -1538,6 +1616,11 @@ menOffNonCrashed(const unsigned int *anBoard, float *afInput)
 static void
 CalculateContactInputs(const TanBoard anBoard, float arInput[])
 {
+    pointmasks apm[2];
+
+    GetPointMasks(anBoard[0], &apm[0]);
+    GetPointMasks(anBoard[1], &apm[1]);
+
     baseInputs(anBoard, arInput);
 
     {
@@ -1546,7 +1629,7 @@ CalculateContactInputs(const TanBoard anBoard, float arInput[])
         /* I accidentally switched sides (0 and 1) when I trained the net */
         menOffNonCrashed(anBoard[0], b + I_OFF1);
 
-        CalculateHalfInputs(anBoard[1], anBoard[0], b);
+        CalculateHalfInputs(anBoard[1], anBoard[0], &apm[1], &apm[0], b);
     }
 
     {
@@ -1554,7 +1637,7 @@ CalculateContactInputs(const TanBoard anBoard, float arInput[])
 
         menOffNonCrashed(anBoard[1], b + I_OFF1);
 
-        CalculateHalfInputs(anBoard[0], anBoard[1], b);
+        CalculateHalfInputs(anBoard[0], anBoard[1], &apm[0], &apm[1], b);
     }
 }
 
@@ -1563,6 +1646,11 @@ CalculateContactInputs(const TanBoard anBoard, float arInput[])
 static void
 CalculateCrashedInputs(const TanBoard anBoard, float arInput[])
 {
+    pointmasks apm[2];
+
+    GetPointMasks(anBoard[0], &apm[0]);
+    GetPointMasks(anBoard[1], &apm[1]);
+
     baseInputs(anBoard, arInput);
 
     {
@@ -1570,7 +1658,7 @@ CalculateCrashedInputs(const TanBoard anBoard, float arInput[])
 
         menOffAll(anBoard[1], b + I_OFF1);
 
-        CalculateHalfInputs(anBoard[1], anBoard[0], b);
+        CalculateHalfInputs(anBoard[1], anBoard[0], &apm[1], &apm[0], b);
     }
 
     {
@@ -1578,7 +1666,7 @@ CalculateCrashedInputs(const TanBoard anBoard, float arInput[])
 
         menOffAll(anBoard[0], b + I_OFF1);
 
-        CalculateHalfInputs(anBoard[0], anBoard[1], b);
+        CalculateHalfInputs(anBoard[0], anBoard[1], &apm[0], &apm[1], b);
     }
 }
 
