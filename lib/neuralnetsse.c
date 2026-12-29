@@ -270,6 +270,7 @@ sigmoid_ps(float_vector xin)
 #define VEC_SET1(x) _mm256_set1_ps(x)
 #define VEC_LOAD(p) _mm256_load_ps(p)
 #define VEC_STORE(p, v) _mm256_store_ps(p, v)
+#define VEC_ADD(a, b) _mm256_add_ps(a, b)
 #define VEC_MUL(a, b) _mm256_mul_ps(a, b)
 #if defined(USE_FMA3)
 #define VEC_MULTADD(a, b, c) _mm256_fmadd_ps(a, b, c)
@@ -280,12 +281,14 @@ sigmoid_ps(float_vector xin)
 #define VEC_SET1(x) _mm_set1_ps(x)
 #define VEC_LOAD(p) _mm_load_ps(p)
 #define VEC_STORE(p, v) _mm_store_ps(p, v)
+#define VEC_ADD(a, b) _mm_add_ps(a, b)
 #define VEC_MUL(a, b) _mm_mul_ps(a, b)
 #define VEC_MULTADD(a, b, c) _mm_add_ps(c, _mm_mul_ps(a, b))
 #else
 #define VEC_SET1(x) vdupq_n_f32(x)
 #define VEC_LOAD(p) vld1q_f32(p)
 #define VEC_STORE(p, v) vst1q_f32(p, v)
+#define VEC_ADD(a, b) vaddq_f32(a, b)
 #define VEC_MUL(a, b) vmulq_f32(a, b)
 #define VEC_MULTADD(a, b, c) vaddq_f32(c, vmulq_f32(a, b))
 #endif
@@ -382,6 +385,30 @@ HorizontalSum(float_vector sum)
 #endif
 }
 
+/* Calculate the output nodes from the hidden ones, all of them in the same
+ * pass: each addition has to wait for the previous one in the same sum, but
+ * not for those in the others. */
+
+static inline void
+OutputNodes(const neuralnet * restrict pnn, const float ar[], const unsigned int cHidden, float arOutput[])
+{
+    float_vector sum[NUM_NN_OUTPUTS];
+    unsigned int i, j;
+
+    for (j = 0; j < NUM_NN_OUTPUTS; j++)
+        sum[j] = VEC_SET1(0.0f);
+
+    for (i = 0; i + VEC_SIZE <= cHidden; i += VEC_SIZE) {
+        const float_vector hidden = VEC_LOAD(ar + i);
+
+        for (j = 0; j < NUM_NN_OUTPUTS; j++)
+            sum[j] = VEC_MULTADD(hidden, VEC_LOAD(pnn->arOutputWeight + j * cHidden + i), sum[j]);
+    }
+
+    for (j = 0; j < NUM_NN_OUTPUTS; j++)
+        arOutput[j] = sigmoid(-pnn->rBetaOutput * (HorizontalSum(sum[j]) + pnn->arOutputThreshold[j]));
+}
+
 #define MAX_NN_INPUTS 256
 
 static void
@@ -390,8 +417,7 @@ EvaluateSSE(const neuralnet * restrict pnn, const float arInput[], float ar[], f
     const unsigned int cHidden = pnn->cHidden;
     unsigned int aiInput[MAX_NN_INPUTS];
     unsigned int cNonZero;
-    unsigned int i, j;
-    float_vector sum[NUM_NN_OUTPUTS];
+    unsigned int i;
 
     g_assert(pnn->cInput <= MAX_NN_INPUTS && pnn->cOutput == NUM_NN_OUTPUTS);
 
@@ -413,21 +439,7 @@ EvaluateSSE(const neuralnet * restrict pnn, const float arInput[], float ar[], f
     if (i + VEC_SIZE <= cHidden)
         HiddenNodes(pnn, arInput, aiInput, cNonZero, ar, i, 1);
 
-    /* Calculate activity at output nodes, all of them in the same pass
-     * over the hidden nodes: each addition has to wait for the previous
-     * one in the same sum, but not for those in the others. */
-    for (j = 0; j < NUM_NN_OUTPUTS; j++)
-        sum[j] = VEC_SET1(0.0f);
-
-    for (i = 0; i + VEC_SIZE <= cHidden; i += VEC_SIZE) {
-        const float_vector hidden = VEC_LOAD(ar + i);
-
-        for (j = 0; j < NUM_NN_OUTPUTS; j++)
-            sum[j] = VEC_MULTADD(hidden, VEC_LOAD(pnn->arOutputWeight + j * cHidden + i), sum[j]);
-    }
-
-    for (j = 0; j < NUM_NN_OUTPUTS; j++)
-        arOutput[j] = sigmoid(-pnn->rBetaOutput * (HorizontalSum(sum[j]) + pnn->arOutputThreshold[j]));
+    OutputNodes(pnn, ar, cHidden, arOutput);
 
 #if defined(USE_AVX)
     _mm256_zeroupper();
@@ -448,6 +460,105 @@ NeuralNetEvaluateSSE(const neuralnet * restrict pnn, /*lint -e{818} */ float arI
 #endif
 
     EvaluateSSE(pnn, arInput, ar, arOutput);
+    return 0;
+}
+
+static inline unsigned int
+LowestBit(unsigned int m)
+{
+#if defined(HAVE___BUILTIN_CLZ)
+    return (unsigned int) __builtin_ctz(m);
+#else
+    unsigned int i = 0;
+
+    for (; !(m & 1); m >>= 1)
+        i++;
+
+    return i;
+#endif
+}
+
+/* Calculate the activity of n * VEC_SIZE hidden nodes, starting with number
+ * iHidden, for the inputs that baseInputs() would make out of anBoard.
+ *
+ * For each point there are 4 of these. One of the first three, or a few of
+ * them on the bar, is 1 if there are chequers. The last one is for those
+ * above the third. Most points are empty and most inputs are 0. */
+
+static inline void
+BoardHiddenNodes(const neuralnet * restrict pnn, const unsigned int anBoard[2][25], const unsigned int aOccupied[2],
+                 float ar[], const unsigned int iHidden, const unsigned int n)
+{
+    static const float arExtra[16] = {
+        0.0f, 0.0f, 0.0f, 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f, 3.5f, 4.0f, 4.5f, 5.0f, 5.5f, 6.0f
+    };
+    const unsigned int cHidden = pnn->cHidden;
+    const float_vector scalevec = VEC_SET1(-pnn->rBetaHidden);
+    float_vector sum[4];
+    unsigned int side, i, j;
+
+    for (j = 0; j < n; j++)
+        sum[j] = VEC_LOAD(pnn->arHiddenThreshold + iHidden + j * VEC_SIZE);
+
+    for (side = 0; side < 2; side++) {
+        const float *const prSide = pnn->arHiddenWeight + iHidden + side * 100 * cHidden;
+        const unsigned int cBar = anBoard[side][24];
+        unsigned int m;
+
+        for (m = aOccupied[side] & 0xffffff; m; m &= m - 1) {
+            const unsigned int iPoint = LowestBit(m);
+            const unsigned int nc = anBoard[side][iPoint];
+            const float *const pr = prSide + iPoint * 4 * cHidden;
+            const float *const prCount = pr + ((nc < 3 ? nc : 3) - 1) * cHidden;
+            const float_vector extra = VEC_SET1(arExtra[nc]);
+
+            for (j = 0; j < n; j++) {
+                sum[j] = VEC_ADD(sum[j], VEC_LOAD(prCount + j * VEC_SIZE));
+                sum[j] = VEC_MULTADD(VEC_LOAD(pr + 3 * cHidden + j * VEC_SIZE), extra, sum[j]);
+            }
+        }
+
+        for (i = 0; i < 4 && i < cBar; i++) {
+            const float *const pr = prSide + (24 * 4 + i) * cHidden;
+            const float_vector input = VEC_SET1(i < 3 ? 1.0f : arExtra[cBar]);
+
+            for (j = 0; j < n; j++)
+                sum[j] = VEC_MULTADD(VEC_LOAD(pr + j * VEC_SIZE), input, sum[j]);
+        }
+    }
+
+    for (j = 0; j < n; j++)
+        VEC_STORE(ar + iHidden + j * VEC_SIZE, sigmoid_ps(VEC_MUL(sum[j], scalevec)));
+}
+
+/* The same as baseInputs() and NeuralNetEvaluateSSE() for the pruning nets,
+ * that have no other inputs, without going through these.
+ * Bit i of aOccupied[side] is whether there are chequers on anBoard[side][i]. */
+
+extern int
+NeuralNetEvaluateBoardSSE(const neuralnet * restrict pnn, const unsigned int anBoard[2][25],
+                          const unsigned int aOccupied[2], float arOutput[])
+{
+    const unsigned int cHidden = pnn->cHidden;
+    SSE_ALIGN(float ar[cHidden]);
+    unsigned int i = 0;
+
+    g_assert(pnn->cInput == 200 && pnn->cOutput == NUM_NN_OUTPUTS);
+
+    for (; i + 4 * VEC_SIZE <= cHidden; i += 4 * VEC_SIZE)
+        BoardHiddenNodes(pnn, anBoard, aOccupied, ar, i, 4);
+    if (i + 2 * VEC_SIZE <= cHidden) {
+        BoardHiddenNodes(pnn, anBoard, aOccupied, ar, i, 2);
+        i += 2 * VEC_SIZE;
+    }
+    if (i + VEC_SIZE <= cHidden)
+        BoardHiddenNodes(pnn, anBoard, aOccupied, ar, i, 1);
+
+    OutputNodes(pnn, ar, cHidden, arOutput);
+
+#if defined(USE_AVX)
+    _mm256_zeroupper();
+#endif
     return 0;
 }
 

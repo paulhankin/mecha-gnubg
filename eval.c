@@ -197,6 +197,43 @@ enum {
 #define NUM_PRUNING_INPUTS (25 * MINPPERPOINT * 2)
 
 
+/* Bit i of these is set if there is, respectively, at least one chequer
+ * and at least two chequers on point i */
+
+typedef struct {
+    unsigned int occupied;
+    unsigned int made;
+} pointmasks;
+
+static inline void
+GetPointMasks(const unsigned int anBoard[25], pointmasks * ppm)
+{
+    unsigned int occupied = 0, made = 0;
+    int i = 0;
+
+#if defined(__SSE2__)
+    for (; i < 24; i += 8) {
+        const __m128i v = _mm_packs_epi32(_mm_loadu_si128((const __m128i *) (const void *) (anBoard + i)),
+                                          _mm_loadu_si128((const __m128i *) (const void *) (anBoard + i + 4)));
+        /* 8 bits for occupied, then 8 bits for made */
+        const unsigned int m =
+            (unsigned int) _mm_movemask_epi8(_mm_packs_epi16(_mm_cmpgt_epi16(v, _mm_setzero_si128()),
+                                                             _mm_cmpgt_epi16(v, _mm_set1_epi16(1))));
+
+        occupied |= (m & 0xff) << i;
+        made |= (m >> 8) << i;
+    }
+#endif
+
+    for (; i < 25; i++) {
+        occupied |= (unsigned int) (anBoard[i] > 0) << i;
+        made |= (unsigned int) (anBoard[i] > 1) << i;
+    }
+
+    ppm->occupied = occupied;
+    ppm->made = made;
+}
+
 #if !defined(LOCKING_VERSION)
 
 f_FindnSaveBestMoves FindnSaveBestMoves = FindnSaveBestMovesNoLocking;
@@ -433,43 +470,6 @@ ComputeTable0(void)
 
         anEscapes[i] = c;
     }
-}
-
-/* Bit i of these is set if there is, respectively, at least one chequer
- * and at least two chequers on point i */
-
-typedef struct {
-    unsigned int occupied;
-    unsigned int made;
-} pointmasks;
-
-static inline void
-GetPointMasks(const unsigned int anBoard[25], pointmasks * ppm)
-{
-    unsigned int occupied = 0, made = 0;
-    int i = 0;
-
-#if defined(__SSE2__)
-    for (; i < 24; i += 8) {
-        const __m128i v = _mm_packs_epi32(_mm_loadu_si128((const __m128i *) (const void *) (anBoard + i)),
-                                          _mm_loadu_si128((const __m128i *) (const void *) (anBoard + i + 4)));
-        /* 8 bits for occupied, then 8 bits for made */
-        const unsigned int m =
-            (unsigned int) _mm_movemask_epi8(_mm_packs_epi16(_mm_cmpgt_epi16(v, _mm_setzero_si128()),
-                                                             _mm_cmpgt_epi16(v, _mm_set1_epi16(1))));
-
-        occupied |= (m & 0xff) << i;
-        made |= (m >> 8) << i;
-    }
-#endif
-
-    for (; i < 25; i++) {
-        occupied |= (unsigned int) (anBoard[i] > 0) << i;
-        made |= (unsigned int) (anBoard[i] > 1) << i;
-    }
-
-    ppm->occupied = occupied;
-    ppm->made = made;
 }
 
 /* The (up to) 12 points in front of an opposing chequer on their point n,
@@ -5449,7 +5449,7 @@ static int ScoreMovesPruned(movelist * pml, const cubeinfo * pci, const evalcont
 #define MIN_PRUNE_MOVES 5
 #define MAX_PRUNE_MOVES (MIN_PRUNE_MOVES + 11)
 
-/* The pruning net's cache entries are fetched for this many moves at a time */
+/* The cache entries are fetched for this many moves at a time */
 #define PREFETCH_MOVES 32
 
 static SIMD_AVX_STACKALIGN void
@@ -5461,7 +5461,6 @@ FindBestMoveInEval(NNState * nnStates, int const nDice0, int const nDice1, const
     positionclass evalClass = CLASS_OVER;
     unsigned int bmovesi[MAX_PRUNE_MOVES];
     unsigned int prune_moves;
-    cacheHash ah[PREFETCH_MOVES];
 
     GenerateMoves(&ml, anBoardIn, nDice0, nDice1, FALSE);
 
@@ -5490,22 +5489,14 @@ FindBestMoveInEval(NNState * nnStates, int const nDice0, int const nDice1, const
     bmovesi[0] = 0;
 
     for (i = 0; i < ml.cMoves; i++) {
+        const neuralnet *const nets[] = { &nnpRace, &nnpCrashed, &nnpContact };
         positionclass pc;
         SSE_ALIGN(float arOutput[NUM_OUTPUTS]);
-        evalcache ec;
         move *const pm = &ml.amMoves[i];
-
-        ec.nEvalContext = 0;
-
-        if (i % PREFETCH_MOVES == 0) {
-            unsigned int j;
-
-            for (j = 0; j < PREFETCH_MOVES && i + j < ml.cMoves; j++) {
-                CopyKey(ml.amMoves[i + j].key, ec.key);
-                ah[j] = CacheGetHash(&ec);
-                CachePrefetch(&cpEval, ah[j]);
-            }
-        }
+#if !defined(USE_SIMD_INSTRUCTIONS)
+        evalcache ec;
+        cacheHash h;
+#endif
 
         PositionFromKeySwapped(anBoardOut, &pm->key);
 
@@ -5517,32 +5508,51 @@ FindBestMoveInEval(NNState * nnStates, int const nDice0, int const nDice1, const
         } else if (pc != evalClass)
             break;
 
-        if (!CacheLookup(&cpEval, ah[i % PREFETCH_MOVES], arOutput, NULL)) {
-            SSE_ALIGN(float arInput[NUM_PRUNING_INPUTS]);
+#if defined(USE_SIMD_INSTRUCTIONS)
+        {
+            /* These nets are so small that evaluating the position again
+             * takes less time than looking for it in the main memory */
+            pointmasks apm[2];
+            unsigned int aOccupied[2];
+
+            (void) nnStates;    /* silence compiler warning */
+            GetPointMasks(anBoardOut[0], &apm[0]);
+            GetPointMasks(anBoardOut[1], &apm[1]);
+            aOccupied[0] = apm[0].occupied;
+            aOccupied[1] = apm[1].occupied;
+
+            NeuralNetEvaluateBoardSSE(nets[pc - CLASS_RACE], (ConstTanBoard) anBoardOut, aOccupied, arOutput);
+            if (pc == CLASS_RACE)
+                /* special evaluation of backgammons
+                 * overrides net output */
+                EvalRaceBG((ConstTanBoard) anBoardOut, arOutput, VARIATION_STANDARD);
+
+            SanityCheck((ConstTanBoard) anBoardOut, arOutput);
+        }
+#else
+        CopyKey(pm->key, ec.key);
+        ec.nEvalContext = 0;
+        h = CacheGetHash(&ec);
+
+        if (!CacheLookup(&cpEval, h, arOutput, NULL)) {
+            float arInput[NUM_PRUNING_INPUTS];
 
             baseInputs((ConstTanBoard) anBoardOut, arInput);
-            {
-                const neuralnet *nets[] = { &nnpRace, &nnpCrashed, &nnpContact };
-                const neuralnet *n = nets[pc - CLASS_RACE];
-#if defined(USE_SIMD_INSTRUCTIONS)
-                (void) nnStates;        /* silence compiler warning */
-                NeuralNetEvaluateSSE(n, arInput, arOutput, NULL);
-#else
-                if (nnStates)
-                    nnStates[pc - CLASS_RACE].state = (i == 0) ? NNSTATE_INCREMENTAL : NNSTATE_DONE;
-                NeuralNetEvaluate(n, arInput, arOutput, nnStates);
-#endif
-                if (pc == CLASS_RACE)
-                    /* special evaluation of backgammons
-                     * overrides net output */
-                    EvalRaceBG((ConstTanBoard) anBoardOut, arOutput, VARIATION_STANDARD);
+            if (nnStates)
+                nnStates[pc - CLASS_RACE].state = (i == 0) ? NNSTATE_INCREMENTAL : NNSTATE_DONE;
+            NeuralNetEvaluate(nets[pc - CLASS_RACE], arInput, arOutput, nnStates);
+            if (pc == CLASS_RACE)
+                /* special evaluation of backgammons
+                 * overrides net output */
+                EvalRaceBG((ConstTanBoard) anBoardOut, arOutput, VARIATION_STANDARD);
 
-                SanityCheck((ConstTanBoard) anBoardOut, arOutput);
-            }
+            SanityCheck((ConstTanBoard) anBoardOut, arOutput);
+
             memcpy(ec.ar, arOutput, sizeof(float) * NUM_OUTPUTS);
             ec.ar[5] = 0.f;
-            CacheAdd(&cpEval, &ec, ah[i % PREFETCH_MOVES]);
+            CacheAdd(&cpEval, &ec, h);
         }
+#endif
         pm->rScore = UtilityME(arOutput, pci);
         if (i < prune_moves) {
             bmovesi[i] = i;

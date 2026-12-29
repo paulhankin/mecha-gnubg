@@ -63,6 +63,8 @@ extern void NeuralNetDestroy(neuralnet * pnn);
 extern int NeuralNetEvaluate(const neuralnet * pnn, float arInput[], float arOutput[], NNState * pnState);
 #else
 extern int NeuralNetEvaluateSSE(const neuralnet * pnn, float arInput[], float arOutput[], NNState * pnState);
+extern int NeuralNetEvaluateBoardSSE(const neuralnet * pnn, const unsigned int anBoard[2][25],
+                                     const unsigned int aOccupied[2], float arOutput[]);
 #endif
 extern int NeuralNetLoad(neuralnet * pnn, FILE * pf);
 extern int NeuralNetLoadBinary(neuralnet * pnn, FILE * pf);
