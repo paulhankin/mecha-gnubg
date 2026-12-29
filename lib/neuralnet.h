@@ -65,6 +65,15 @@ extern int NeuralNetEvaluate(const neuralnet * pnn, float arInput[], float arOut
 extern int NeuralNetEvaluateSSE(const neuralnet * pnn, float arInput[], float arOutput[], NNState * pnState);
 extern int NeuralNetEvaluateBoardSSE(const neuralnet * pnn, const unsigned int anBoard[2][25],
                                      const unsigned int aOccupied[2], float arOutput[]);
+/* The sums of the hidden nodes for each number of chequers on each point */
+#define NN_POINTS 57            /* 25 for each side, and up to a last one that is always empty */
+extern float *NeuralNetPointSums(const neuralnet * pnn);
+extern void NeuralNetEvaluatePoints(const neuralnet * pnn, const float arPointSums[], const float arFrom[],
+                                    const unsigned int anKey0[7], const unsigned int anKey1[7], float arOutput[]);
+extern void NeuralNetEvaluateFrom(const neuralnet * pnn, const float arFrom[], const unsigned int aiInput[],
+                                  const float arDiff[], const unsigned int cActive, float arSave[], float arOutput[]);
+extern unsigned int NeuralNetDiffInputs(const float arInput[], const float arBase[], const unsigned int cInput,
+                                        const unsigned int iFirst, unsigned int aiInput[], float arDiff[]);
 #endif
 extern int NeuralNetLoad(neuralnet * pnn, FILE * pf);
 extern int NeuralNetLoadBinary(neuralnet * pnn, FILE * pf);

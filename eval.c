@@ -234,6 +234,39 @@ GetPointMasks(const unsigned int anBoard[25], pointmasks * ppm)
     ppm->made = made;
 }
 
+static inline int
+msb32(int n)
+#ifdef HAVE___BUILTIN_CLZ
+{
+    return 31 - __builtin_clz(n);       /* or __builtin_clz() ^ 31 */
+}
+#else
+/* from rosettacode.org */
+{
+    int b = 0;
+#define step(x) if (n >= 1 << x) b += x, n >>= x
+    step(16);
+    step(8);
+    step(4);
+    step(2);
+    step(1);
+#undef step
+    return b;
+}
+#endif
+
+/* the lowest bit set in n, which may not be 0 */
+
+static inline int
+lsb32(unsigned int n)
+{
+#ifdef HAVE___BUILTIN_CLZ
+    return __builtin_ctz(n);
+#else
+    return msb32((int) (n & (0u - n)));
+#endif
+}
+
 /* The key of a position with the sides swapped */
 
 static inline void
@@ -247,6 +280,101 @@ SwapKey(const positionkey * pkey, positionkey * pkeySwapped)
     }
     pkeySwapped->data[6] = (pkey->data[6] >> 4) | ((pkey->data[6] & 0x0f) << 4);
 }
+
+#if defined(USE_SIMD_INSTRUCTIONS)
+
+/* A position that others are compared to, for a net */
+
+typedef struct {
+    int fSet;
+    positionkey key;
+    float *arSum;               /* the sums of its hidden nodes */
+    float *arMore;              /* its inputs other than the numbers of chequers */
+} basepos;
+
+extern float *aarPruningSums[3];
+
+extern void EvaluateFromBase(const TanBoard anBoard, const positionkey * pkey, const positionclass pc, basepos * pBase,
+                             float arOutput[NUM_OUTPUTS]);
+
+/* List the inputs about a point that change when it has n1 chequers instead of n0.
+ * iInput is the number of the first of these. */
+
+static inline unsigned int
+DiffPoint(const unsigned int iInput, const unsigned int n0, const unsigned int n1, unsigned int aiInput[],
+          float arDiff[], unsigned int c)
+{
+    const unsigned int k0 = MIN(n0, 3), k1 = MIN(n1, 3);
+    const int m0 = (int) MAX(n0, 3), m1 = (int) MAX(n1, 3);
+
+    /* write everything, but only keep what is needed: the conditions are
+     * too hard to predict to branch on them */
+    aiInput[c] = iInput + k0 - 1;
+    arDiff[c] = -1.0f;
+    c += (k0 != 0) & (k0 != k1);
+    aiInput[c] = iInput + k1 - 1;
+    arDiff[c] = 1.0f;
+    c += (k1 != 0) & (k0 != k1);
+    aiInput[c] = iInput + 3;
+    arDiff[c] = (float) (m1 - m0) * 0.5f;
+    c += m0 != m1;
+
+    return c;
+}
+
+/* List the inputs that baseInputs() would make different for two positions,
+ * given the keys of what they are with the sides swapped. The arrays need
+ * room for two more than there are. */
+
+static unsigned int
+DiffBaseInputs(const positionkey * pkey0, const positionkey * pkey1, unsigned int aiInput[], float arDiff[])
+{
+    unsigned int c = 0;
+    unsigned int i, side;
+
+    for (side = 0; side < 2; side++) {
+        const unsigned int *const pd0 = pkey0->data + side * 3;
+        const unsigned int *const pd1 = pkey1->data + side * 3;
+        unsigned int m = 0;
+
+        /* bit 4 * k + i is for point 8 * i + k */
+        for (i = 0; i < 3; i++) {
+            unsigned int d = pd0[i] ^ pd1[i];
+
+            d |= d >> 2;
+            d |= d >> 1;
+            m |= (d & 0x11111111) << i;
+        }
+
+        for (; m; m &= m - 1) {
+            const unsigned int b = (unsigned int) lsb32(m);
+            const unsigned int k = b & ~3u;
+
+            i = b & 3;
+            c = DiffPoint(side * 100 + i * 32 + k, (pd0[i] >> k) & 0xf, (pd1[i] >> k) & 0xf, aiInput, arDiff, c);
+        }
+    }
+
+    if (pkey0->data[6] != pkey1->data[6])
+        for (side = 0; side < 2; side++) {
+            const unsigned int n0 = (pkey0->data[6] >> (side ? 0 : 4)) & 0xf;
+            const unsigned int n1 = (pkey1->data[6] >> (side ? 0 : 4)) & 0xf;
+
+            for (i = 0; i < 3; i++)
+                if ((n0 > i) != (n1 > i)) {
+                    aiInput[c] = side * 100 + 24 * 4 + i;
+                    arDiff[c++] = n1 > i ? 1.0f : -1.0f;
+                }
+            if (n0 > 3 || n1 > 3) {
+                aiInput[c] = side * 100 + 24 * 4 + 3;
+                arDiff[c++] = ((float) MAX(n1, 3) - (float) MAX(n0, 3)) / 2.0f;
+            }
+        }
+
+    return c;
+}
+
+#endif
 
 #if !defined(LOCKING_VERSION)
 
@@ -288,6 +416,9 @@ static int anEnterLoss[2][64];
 neuralnet nnContact, nnRace, nnCrashed;
 
 neuralnet nnpContact, nnpRace, nnpCrashed;
+#if defined(USE_SIMD_INSTRUCTIONS)
+float *aarPruningSums[3];       /* for the race, crashed and contact pruning nets */
+#endif
 
 bearoffcontext *pbcOS = NULL;
 bearoffcontext *pbcTS = NULL;
@@ -422,39 +553,6 @@ float rRaceMin[2] = { 0.6f, 0.6f };
 float rCrashedX[2] = { 0.68f, 0.76f };
 float rContactX[2] = { 0.68f, 0.76f };
 
-
-static inline int
-msb32(int n)
-#ifdef HAVE___BUILTIN_CLZ
-{
-    return 31 - __builtin_clz(n);       /* or __builtin_clz() ^ 31 */
-}
-#else
-/* from rosettacode.org */
-{
-    int b = 0;
-#define step(x) if (n >= 1 << x) b += x, n >>= x
-    step(16);
-    step(8);
-    step(4);
-    step(2);
-    step(1);
-#undef step
-    return b;
-}
-#endif
-
-/* the lowest bit set in n, which may not be 0 */
-
-static inline int
-lsb32(unsigned int n)
-{
-#ifdef HAVE___BUILTIN_CLZ
-    return __builtin_ctz(n);
-#else
-    return msb32((int) (n & (0u - n)));
-#endif
-}
 
 /* the number of bits set in m; there are few of them */
 
@@ -599,6 +697,15 @@ DestroyWeights(void)
     NeuralNetDestroy(&nnpContact);
     NeuralNetDestroy(&nnpCrashed);
     NeuralNetDestroy(&nnpRace);
+
+#if defined(USE_SIMD_INSTRUCTIONS)
+    {
+        int i;
+
+        for (i = 0; i < 3; i++)
+            sse_free(aarPruningSums[i]);
+    }
+#endif
 }
 
 extern int
@@ -854,6 +961,11 @@ EvalInitialise(char *szWeights, char *szWeightsBinary, int fNoBearoff, void (*pf
         exit(EXIT_FAILURE);
     }
 
+#if defined(USE_SIMD_INSTRUCTIONS)
+    aarPruningSums[CLASS_RACE - CLASS_RACE] = NeuralNetPointSums(&nnpRace);
+    aarPruningSums[CLASS_CRASHED - CLASS_RACE] = NeuralNetPointSums(&nnpCrashed);
+    aarPruningSums[CLASS_CONTACT - CLASS_RACE] = NeuralNetPointSums(&nnpContact);
+#endif
 }
 
 /* The highest bit set in m, or -1. Bit 31 of m is not. */
@@ -1390,60 +1502,50 @@ menOffNonCrashed(const unsigned int *anBoard, float *afInput)
 /* Calculates contact neural net inputs from the board position. */
 
 static void
-CalculateContactInputs(const TanBoard anBoard, float arInput[])
+ContactMoreInputs(const TanBoard anBoard, float b[])
 {
     pointmasks apm[2];
 
     GetPointMasks(anBoard[0], &apm[0]);
     GetPointMasks(anBoard[1], &apm[1]);
 
+    /* I accidentally switched sides (0 and 1) when I trained the net */
+    menOffNonCrashed(anBoard[0], b + I_OFF1);
+    CalculateHalfInputs(anBoard[1], anBoard[0], &apm[1], &apm[0], b);
+
+    menOffNonCrashed(anBoard[1], b + MORE_INPUTS + I_OFF1);
+    CalculateHalfInputs(anBoard[0], anBoard[1], &apm[0], &apm[1], b + MORE_INPUTS);
+}
+
+static void
+CalculateContactInputs(const TanBoard anBoard, float arInput[])
+{
     baseInputs(anBoard, arInput);
-
-    {
-        float *b = arInput + MINPPERPOINT * 25 * 2;
-
-        /* I accidentally switched sides (0 and 1) when I trained the net */
-        menOffNonCrashed(anBoard[0], b + I_OFF1);
-
-        CalculateHalfInputs(anBoard[1], anBoard[0], &apm[1], &apm[0], b);
-    }
-
-    {
-        float *b = arInput + (MINPPERPOINT * 25 * 2 + MORE_INPUTS);
-
-        menOffNonCrashed(anBoard[1], b + I_OFF1);
-
-        CalculateHalfInputs(anBoard[0], anBoard[1], &apm[0], &apm[1], b);
-    }
+    ContactMoreInputs(anBoard, arInput + MINPPERPOINT * 25 * 2);
 }
 
 /* Calculates crashed neural net inputs from the board position. */
 
 static void
-CalculateCrashedInputs(const TanBoard anBoard, float arInput[])
+CrashedMoreInputs(const TanBoard anBoard, float b[])
 {
     pointmasks apm[2];
 
     GetPointMasks(anBoard[0], &apm[0]);
     GetPointMasks(anBoard[1], &apm[1]);
 
+    menOffAll(anBoard[1], b + I_OFF1);
+    CalculateHalfInputs(anBoard[1], anBoard[0], &apm[1], &apm[0], b);
+
+    menOffAll(anBoard[0], b + MORE_INPUTS + I_OFF1);
+    CalculateHalfInputs(anBoard[0], anBoard[1], &apm[0], &apm[1], b + MORE_INPUTS);
+}
+
+static void
+CalculateCrashedInputs(const TanBoard anBoard, float arInput[])
+{
     baseInputs(anBoard, arInput);
-
-    {
-        float *b = arInput + MINPPERPOINT * 25 * 2;
-
-        menOffAll(anBoard[1], b + I_OFF1);
-
-        CalculateHalfInputs(anBoard[1], anBoard[0], &apm[1], &apm[0], b);
-    }
-
-    {
-        float *b = arInput + (MINPPERPOINT * 25 * 2 + MORE_INPUTS);
-
-        menOffAll(anBoard[0], b + I_OFF1);
-
-        CalculateHalfInputs(anBoard[0], anBoard[1], &apm[0], &apm[1], b);
-    }
+    CrashedMoreInputs(anBoard, arInput + MINPPERPOINT * 25 * 2);
 }
 
 extern void
@@ -1989,6 +2091,50 @@ EvalCrashed(const TanBoard anBoard, float arOutput[], const bgvariation UNUSED(b
     return NeuralNetEvaluate(&nnCrashed, arInput, arOutput, nnStates ? nnStates + (CLASS_CRASHED - CLASS_RACE) : NULL);
 #endif
 }
+
+#if defined(USE_SIMD_INSTRUCTIONS)
+
+/* The same as EvalContact() or EvalCrashed(), and SanityCheck(), for a
+ * position that has most of its inputs in common with those evaluated
+ * before with the same pBase. pkey is the one before swapping sides. */
+
+extern SIMD_AVX_STACKALIGN void
+EvaluateFromBase(const TanBoard anBoard, const positionkey * pkey, const positionclass pc, basepos * pBase,
+                 float arOutput[NUM_OUTPUTS])
+{
+    const neuralnet *const pnn = (pc == CLASS_CONTACT) ? &nnContact : &nnCrashed;
+    static const positionkey keyEmpty = { {0} };
+    SSE_ALIGN(float arMore[2 * MORE_INPUTS]);
+    float arZero[2 * MORE_INPUTS];
+    unsigned int aiInput[NUM_INPUTS];
+    float arDiff[NUM_INPUTS];
+    unsigned int c;
+
+    if (pc == CLASS_CONTACT)
+        ContactMoreInputs(anBoard, arMore);
+    else
+        CrashedMoreInputs(anBoard, arMore);
+
+    if (!pBase->fSet)
+        memset(arZero, 0, sizeof(arZero));
+
+    c = DiffBaseInputs(pBase->fSet ? &pBase->key : &keyEmpty, pkey, aiInput, arDiff);
+    c += NeuralNetDiffInputs(arMore, pBase->fSet ? pBase->arMore : arZero, 2 * MORE_INPUTS, NUM_PRUNING_INPUTS,
+                             aiInput + c, arDiff + c);
+
+    if (pBase->fSet)
+        NeuralNetEvaluateFrom(pnn, pBase->arSum, aiInput, arDiff, c, NULL, arOutput);
+    else {
+        NeuralNetEvaluateFrom(pnn, pnn->arHiddenThreshold, aiInput, arDiff, c, pBase->arSum, arOutput);
+        CopyKey(*pkey, pBase->key);
+        memcpy(pBase->arMore, arMore, sizeof(arMore));
+        pBase->fSet = TRUE;
+    }
+
+    SanityCheck(anBoard, arOutput);
+}
+
+#endif
 
 extern int
 EvalOver(const TanBoard anBoard, float arOutput[], const bgvariation bgv, NNState * UNUSED(nnStates))
@@ -5243,7 +5389,11 @@ static int EvaluatePositionFull(NNState * nnStates, const TanBoard anBoard, floa
  * different classes: these nets can't compare them. */
 
 static SIMD_AVX_STACKALIGN unsigned int
-PruneMoves(NNState * nnStates, movelist * pml, cubeinfo * const pci, unsigned int bmovesi[MAX_PRUNE_MOVES])
+PruneMoves(NNState * nnStates, movelist * pml, cubeinfo * const pci, unsigned int bmovesi[MAX_PRUNE_MOVES]
+#if defined(USE_SIMD_INSTRUCTIONS)
+           , basepos aBase[3]
+#endif
+    )
 {
     unsigned int i;
     TanBoard anBoard;
@@ -5284,16 +5434,23 @@ PruneMoves(NNState * nnStates, movelist * pml, cubeinfo * const pci, unsigned in
         {
             /* These nets are so small that evaluating the position again
              * takes less time than looking for it in the main memory */
-            pointmasks apm[2];
-            unsigned int aOccupied[2];
-
+            const neuralnet *const pnn = nets[pc - CLASS_RACE];
+            basepos *const pBase = &aBase[pc - CLASS_RACE];
             (void) nnStates;    /* silence compiler warning */
-            GetPointMasks(anBoard[0], &apm[0]);
-            GetPointMasks(anBoard[1], &apm[1]);
-            aOccupied[0] = apm[0].occupied;
-            aOccupied[1] = apm[1].occupied;
 
-            NeuralNetEvaluateBoardSSE(nets[pc - CLASS_RACE], (ConstTanBoard) anBoard, aOccupied, arOutput);
+            if (!pBase->fSet) {
+                /* the position before the move */
+                static const positionkey keyEmpty = { {0} };
+                unsigned int aiInput[NUM_PRUNING_INPUTS + 2];
+                float arDiff[NUM_PRUNING_INPUTS + 2];
+                const unsigned int c = DiffBaseInputs(&keyEmpty, &pBase->key, aiInput, arDiff);
+
+                NeuralNetEvaluateFrom(pnn, pnn->arHiddenThreshold, aiInput, arDiff, c, pBase->arSum, arOutput);
+                pBase->fSet = TRUE;
+            }
+
+            NeuralNetEvaluatePoints(pnn, aarPruningSums[pc - CLASS_RACE], pBase->arSum, pBase->key.data, pm->key.data,
+                                    arOutput);
             if (pc == CLASS_RACE)
                 /* special evaluation of backgammons
                  * overrides net output */
@@ -5415,6 +5572,20 @@ FindBestMovesInEval(const TanBoard anBoardIn, TanBoard aanBoardOut[NUM_ROLLS], c
     unsigned int iRoll = 0, i, j;
     int n0, n1;
     int r = 0;                  /* return value */
+#if defined(USE_SIMD_INSTRUCTIONS)
+    basepos aBasePruning[3], aBase[3];
+    const neuralnet *const apnnPruning[] = { &nnpRace, &nnpCrashed, &nnpContact };
+    const neuralnet *const apnn[] = { &nnRace, &nnCrashed, &nnContact };
+
+    for (i = 0; i < 3; i++) {
+        PositionKey(anBoardIn, &aBasePruning[i].key);
+        aBasePruning[i].arSum = g_alloca(apnnPruning[i]->cHidden * sizeof(float));
+        aBasePruning[i].fSet = FALSE;
+        aBase[i].arSum = g_alloca(apnn[i]->cHidden * sizeof(float));
+        aBase[i].arMore = g_alloca(2 * MORE_INPUTS * sizeof(float));
+        aBase[i].fSet = FALSE;
+    }
+#endif
 
     ciOpp.fMove = !ciOpp.fMove;
     nEvalContext = EvalKey(pec->fCubeful ? &ecBasic : pec, 0, &ciOpp, FALSE);
@@ -5444,7 +5615,11 @@ FindBestMovesInEval(const TanBoard anBoardIn, TanBoard aanBoardOut[NUM_ROLLS], c
                 continue;
             }
 
+#if defined(USE_SIMD_INSTRUCTIONS)
+            ac[iRoll] = PruneMoves(nnStates, &ml, pci, bmovesi, aBasePruning);
+#else
             ac[iRoll] = PruneMoves(nnStates, &ml, pci, bmovesi);
+#endif
 
             if (ac[iRoll] == 0) {
                 /* there may be too many moves to keep them for later */
@@ -5475,7 +5650,11 @@ FindBestMovesInEval(const TanBoard anBoardIn, TanBoard aanBoardOut[NUM_ROLLS], c
         else {
             /* the same, without going through the cache for cubeful equities */
             if (!cCache || !CacheLookup(&cEval, cand.ah[i], arEval, NULL)) {
+#if defined(USE_SIMD_INSTRUCTIONS)
+                EvaluateFromBase((ConstTanBoard) anBoard, &cand.akey[i], pc, &aBase[pc - CLASS_RACE], arEval);
+#else
                 r = EvaluatePositionFull(nnStates, (ConstTanBoard) anBoard, arEval, &ciOpp, &ecBasic, 0, pc);
+#endif
                 if (cCache) {
                     evalcache ec;
 

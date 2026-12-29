@@ -281,6 +281,21 @@ sigmoid_ps(float_vector xin)
 
 #endif                          // USE_SSE2 or USE_AVX
 
+static inline unsigned int
+LowestBit64(uint64_t m)
+{
+#if defined(HAVE___BUILTIN_CLZ)
+    return (unsigned int) __builtin_ctzll(m);
+#else
+    unsigned int i = 0;
+
+    for (; !(m & 1); m >>= 1)
+        i++;
+
+    return i;
+#endif
+}
+
 /* List the inputs that are different from those in arBase[] in aiInput[] and
  * by how much in arDiff[]. Return how many there are. If arBase is NULL,
  * these are the inputs that are not zero (typically 1 in 5). */
@@ -418,8 +433,197 @@ OutputNodes(const neuralnet * restrict pnn, const float ar[], const unsigned int
             sum[j] = VEC_MULTADD(hidden, VEC_LOAD(pnn->arOutputWeight + j * cHidden + i), sum[j]);
     }
 
+#if defined(USE_AVX)
+    {
+        /* Add the elements of the 5 vectors, and calculate the function for
+         * all of them, without storing any before the end */
+        const __m256 v = _mm256_hadd_ps(_mm256_hadd_ps(sum[0], sum[1]), _mm256_hadd_ps(sum[2], sum[3]));
+        const __m128 v4 = _mm_add_ps(_mm256_castps256_ps128(sum[4]), _mm256_extractf128_ps(sum[4], 1));
+        const __m128 v44 = _mm_add_ps(v4, _mm_movehl_ps(v4, v4));
+        const __m128 x03 = _mm_add_ps(_mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1)),
+                                      _mm_loadu_ps(pnn->arOutputThreshold));
+        const __m128 x4 = _mm_add_ss(_mm_add_ss(v44, _mm_shuffle_ps(v44, v44, 1)),
+                                     _mm_load_ss(pnn->arOutputThreshold + 4));
+        const __m256 x = _mm256_mul_ps(_mm256_insertf128_ps(_mm256_castps128_ps256(x03), x4, 1),
+                                       _mm256_set1_ps(-pnn->rBetaOutput));
+        /* the division is exact, unlike for the hidden nodes */
+        const __m256 r = _mm256_div_ps(ones.ps, sigmoid_denominator_ps(_mm256_and_ps(x, abs_mask.ps)));
+        const __m256 y = _mm256_blendv_ps(r, _mm256_sub_ps(ones.ps, r), x);
+
+        _mm_storeu_ps(arOutput, _mm256_castps256_ps128(y));
+        _mm_store_ss(arOutput + 4, _mm256_extractf128_ps(y, 1));
+    }
+#else
     for (j = 0; j < NUM_NN_OUTPUTS; j++)
         arOutput[j] = sigmoid(-pnn->rBetaOutput * (HorizontalSum(sum[j]) + pnn->arOutputThreshold[j]));
+#endif
+}
+
+/* Evaluate a net from the sums of the hidden nodes for another position (or
+ * their thresholds) and the inputs that are different. Save the new sums to
+ * arSave[] if it is not NULL. */
+
+extern void
+NeuralNetEvaluateFrom(const neuralnet * restrict pnn, const float arFrom[], const unsigned int aiInput[],
+                      const float arDiff[], const unsigned int cActive, float arSave[], float arOutput[])
+{
+    const unsigned int cHidden = pnn->cHidden;
+    SSE_ALIGN(float ar[cHidden]);
+    unsigned int i = 0;
+
+    /* Calculate activity at hidden nodes */
+    for (; i + 8 * VEC_SIZE <= cHidden; i += 8 * VEC_SIZE)
+        HiddenNodes(pnn, aiInput, arDiff, cActive, arFrom, arSave, ar, i, 8);
+    if (i + 4 * VEC_SIZE <= cHidden) {
+        HiddenNodes(pnn, aiInput, arDiff, cActive, arFrom, arSave, ar, i, 4);
+        i += 4 * VEC_SIZE;
+    }
+    if (i + 2 * VEC_SIZE <= cHidden) {
+        HiddenNodes(pnn, aiInput, arDiff, cActive, arFrom, arSave, ar, i, 2);
+        i += 2 * VEC_SIZE;
+    }
+    if (i + VEC_SIZE <= cHidden)
+        HiddenNodes(pnn, aiInput, arDiff, cActive, arFrom, arSave, ar, i, 1);
+
+    /* Calculate activity at output nodes */
+    OutputNodes(pnn, ar, cHidden, arOutput);
+
+#if defined(USE_AVX)
+    _mm256_zeroupper();
+#endif
+}
+
+/* For a net whose inputs are those of baseInputs(), make a table of what each
+ * number of chequers on each point adds to the hidden nodes */
+
+extern float *
+NeuralNetPointSums(const neuralnet * pnn)
+{
+    const unsigned int cHidden = pnn->cHidden;
+    float *const ar = sse_malloc(NN_POINTS * 16 * cHidden * sizeof(float));
+    unsigned int iPoint, n, i, j;
+
+    g_assert(pnn->cInput == 200);
+
+    memset(ar, 0, NN_POINTS * 16 * cHidden * sizeof(float));
+
+    for (iPoint = 0; iPoint < 50; iPoint++)
+        for (n = 1; n < 16; n++)
+            for (i = 0; i < 4; i++) {
+                const float *const prWeight = pnn->arHiddenWeight + (iPoint * 4 + i) * cHidden;
+                float r;
+
+                if (i == 3)
+                    r = n > 3 ? (float) (n - 3) / 2.0f : 0.0f;
+                else if (iPoint % 25 == 24)     /* the bar */
+                    r = n > i ? 1.0f : 0.0f;
+                else
+                    r = (n < 3 ? n : 3) == i + 1 ? 1.0f : 0.0f;
+
+                for (j = 0; j < cHidden; j++)
+                    ar[(iPoint * 16 + n) * cHidden + j] += r * prWeight[j];
+            }
+
+    return ar;
+}
+
+static inline void
+PointHiddenNodes(const neuralnet * restrict pnn, const float arPointSums[], const float arFrom[],
+                 const unsigned int aiOld[], const unsigned int aiNew[], const unsigned int c, float ar[],
+                 const unsigned int iHidden, const unsigned int n)
+{
+    const float_vector scalevec = VEC_SET1(-pnn->rBetaHidden);
+    float_vector sum[4];
+    unsigned int i, j;
+
+    for (j = 0; j < n; j++)
+        sum[j] = VEC_LOADU(arFrom + iHidden + j * VEC_SIZE);
+
+    for (i = 0; i < c; i++) {
+        const float *const prOld = arPointSums + aiOld[i] * pnn->cHidden + iHidden;
+        const float *const prNew = arPointSums + aiNew[i] * pnn->cHidden + iHidden;
+
+        for (j = 0; j < n; j++)
+            sum[j] = VEC_ADD(sum[j], VEC_SUB(VEC_LOAD(prNew + j * VEC_SIZE), VEC_LOAD(prOld + j * VEC_SIZE)));
+    }
+
+    for (j = 0; j < n; j++)
+        VEC_STORE(ar + iHidden + j * VEC_SIZE, sigmoid_ps(VEC_MUL(sum[j], scalevec)));
+}
+
+/* Evaluate such a net from the sums for another position. The positions are
+ * given by their keys, where the sides are swapped. */
+
+extern void
+NeuralNetEvaluatePoints(const neuralnet * restrict pnn, const float arPointSums[], const float arFrom[],
+                        const unsigned int anKey0[7], const unsigned int anKey1[7], float arOutput[])
+{
+    const unsigned int cHidden = pnn->cHidden;
+    SSE_ALIGN(float ar[cHidden]);
+    unsigned int aiOld[50], aiNew[50];
+    unsigned int c = 0;
+    unsigned int i;
+    uint64_t m = 0;
+
+    /* bit 32 * side + 4 * k + i is for point 8 * i + k */
+    for (i = 0; i < 6; i++) {
+        unsigned int d = anKey0[i] ^ anKey1[i];
+
+        d |= d >> 2;
+        d |= d >> 1;
+        m |= (uint64_t) (d & 0x11111111) << (i < 3 ? i : 32 + i - 3);
+    }
+
+    /* Most moves change up to 4 points. Always do that many, for the end of
+     * the loops to be predictable. Bit 63 is for the point that is always
+     * empty. */
+    for (; c < 4 || m; c++, m &= m - 1) {
+        const unsigned int b = LowestBit64(m | (uint64_t) 1 << 63);
+        const unsigned int k = b & 28;
+        const unsigned int iWord = (b >> 5) * 3 + (b & 3);
+        const unsigned int iPoint = (b >> 5) * 25 + (b & 3) * 8 + k / 4;
+
+        aiOld[c] = iPoint * 16 + ((anKey0[iWord] >> k) & 0xf);
+        aiNew[c] = iPoint * 16 + ((anKey1[iWord] >> k) & 0xf);
+    }
+
+    if (anKey0[6] != anKey1[6]) {
+        aiOld[c] = 24 * 16 + ((anKey0[6] >> 4) & 0xf);
+        aiNew[c++] = 24 * 16 + ((anKey1[6] >> 4) & 0xf);
+        aiOld[c] = 49 * 16 + (anKey0[6] & 0xf);
+        aiNew[c++] = 49 * 16 + (anKey1[6] & 0xf);
+    }
+
+    for (i = 0; i + 4 * VEC_SIZE <= cHidden; i += 4 * VEC_SIZE)
+        PointHiddenNodes(pnn, arPointSums, arFrom, aiOld, aiNew, c, ar, i, 4);
+    if (i + 2 * VEC_SIZE <= cHidden) {
+        PointHiddenNodes(pnn, arPointSums, arFrom, aiOld, aiNew, c, ar, i, 2);
+        i += 2 * VEC_SIZE;
+    }
+    if (i + VEC_SIZE <= cHidden)
+        PointHiddenNodes(pnn, arPointSums, arFrom, aiOld, aiNew, c, ar, i, 1);
+
+    OutputNodes(pnn, ar, cHidden, arOutput);
+
+#if defined(USE_AVX)
+    _mm256_zeroupper();
+#endif
+}
+
+/* List the inputs from number iFirst, a multiple of 8, that are different
+ * between arInput[] and arBase[] */
+
+extern unsigned int
+NeuralNetDiffInputs(const float arInput[], const float arBase[], const unsigned int cInput,
+                    const unsigned int iFirst, unsigned int aiInput[], float arDiff[])
+{
+    const unsigned int c = ActiveInputs(arInput, arBase, cInput, aiInput, arDiff);
+    unsigned int i;
+
+    for (i = 0; i < c; i++)
+        aiInput[i] += iFirst;
+
+    return c;
 }
 
 #define MAX_NN_INPUTS 256
@@ -428,19 +632,15 @@ extern int
 NeuralNetEvaluateSSE(const neuralnet * restrict pnn, /*lint -e{818} */ float arInput[],
                      float arOutput[], NNState * pnState)
 {
-    const unsigned int cHidden = pnn->cHidden;
-    SSE_ALIGN(float ar[cHidden]);
     unsigned int aiInput[MAX_NN_INPUTS];
     float arDiff[MAX_NN_INPUTS];
     const float *arFrom = pnn->arHiddenThreshold;
     const float *arBase = NULL;
     float *arSave = NULL;
     unsigned int cActive;
-    unsigned int i;
 
 #if DEBUG_SSE
     g_assert(sse_aligned(arOutput));
-    g_assert(sse_aligned(ar));
     g_assert(sse_aligned(arInput));
 #endif
 
@@ -460,18 +660,8 @@ NeuralNetEvaluateSSE(const neuralnet * restrict pnn, /*lint -e{818} */ float arI
 
     cActive = ActiveInputs(arInput, arBase, pnn->cInput, aiInput, arDiff);
 
-    /* Calculate activity at hidden nodes */
-    for (i = 0; i + 8 * VEC_SIZE <= cHidden; i += 8 * VEC_SIZE)
-        HiddenNodes(pnn, aiInput, arDiff, cActive, arFrom, arSave, ar, i, 8);
-    for (; i + VEC_SIZE <= cHidden; i += VEC_SIZE)
-        HiddenNodes(pnn, aiInput, arDiff, cActive, arFrom, arSave, ar, i, 1);
+    NeuralNetEvaluateFrom(pnn, arFrom, aiInput, arDiff, cActive, arSave, arOutput);
 
-    /* Calculate activity at output nodes */
-    OutputNodes(pnn, ar, cHidden, arOutput);
-
-#if defined(USE_AVX)
-    _mm256_zeroupper();
-#endif
     return 0;
 }
 
