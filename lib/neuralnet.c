@@ -116,6 +116,17 @@ NNevalAction(NNState * pnState)
     return NNEVAL_NONE;         /* for the picky compiler */
 }
 
+/* The activity of a hidden node, from its sum */
+
+static inline float
+HiddenActivity(const neuralnet * pnn, const float r)
+{
+    if (pnn->rBetaHidden == NN_SQUARED_RELU)
+        return r > 0.0f ? r * r : 0.0f;
+
+    return sigmoid(-pnn->rBetaHidden * r);
+}
+
 static void
 Evaluate(const neuralnet * pnn, const float arInput[], float ar[], float arOutput[], float *saveAr)
 {
@@ -150,7 +161,7 @@ Evaluate(const neuralnet * pnn, const float arInput[], float ar[], float arOutpu
         memcpy(saveAr, ar, cHidden * sizeof(*saveAr));
 
     for (i = 0; i < cHidden; i++)
-        ar[i] = sigmoid(-pnn->rBetaHidden * ar[i]);
+        ar[i] = HiddenActivity(pnn, ar[i]);
 
     /* Calculate activity at output nodes */
     prWeight = pnn->arOutputWeight;
@@ -198,7 +209,7 @@ EvaluateFromBase(const neuralnet * pnn, const float arInputDif[], float ar[], fl
     }
 
     for (i = 0; i < pnn->cHidden; i++)
-        ar[i] = sigmoid(-pnn->rBetaHidden * ar[i]);
+        ar[i] = HiddenActivity(pnn, ar[i]);
 
     /* Calculate activity at output nodes */
     prWeight = pnn->arOutputWeight;
@@ -259,6 +270,12 @@ NeuralNetEvaluate(const neuralnet * pnn, float arInput[], float arOutput[], NNSt
 }
 #endif
 
+static int
+ValidBetas(const neuralnet * pnn)
+{
+    return (pnn->rBetaHidden > 0.0f || pnn->rBetaHidden == NN_SQUARED_RELU) && pnn->rBetaOutput > 0.0f;
+}
+
 extern int
 NeuralNetLoad(neuralnet * pnn, FILE * pf)
 {
@@ -270,7 +287,7 @@ NeuralNetLoad(neuralnet * pnn, FILE * pf)
     if (fscanf(pf, "%u %u %u %15s %f %f\n", &pnn->cInput, &pnn->cHidden,
                &pnn->cOutput, dummy, &pnn->rBetaHidden,
                &pnn->rBetaOutput) < 5 || pnn->cInput < 1 ||
-        pnn->cHidden < 1 || pnn->cOutput < 1 || pnn->rBetaHidden <= 0.0f || pnn->rBetaOutput <= 0.0f) {
+        pnn->cHidden < 1 || pnn->cOutput < 1 || !ValidBetas(pnn)) {
         errno = EINVAL;
         return -1;
     }
@@ -315,7 +332,7 @@ NeuralNetLoadBinary(neuralnet * pnn, FILE * pf)
     FREAD(&pnn->rBetaHidden, 1);
     FREAD(&pnn->rBetaOutput, 1);
 
-    if (pnn->cInput < 1 || pnn->cHidden < 1 || pnn->cOutput < 1 || pnn->rBetaHidden <= 0.0f || pnn->rBetaOutput <= 0.0f) {
+    if (pnn->cInput < 1 || pnn->cHidden < 1 || pnn->cOutput < 1 || !ValidBetas(pnn)) {
         errno = EINVAL;
         return -1;
     }

@@ -24,6 +24,11 @@
 #include <stdio.h>
 #include "common.h"
 
+/* The activity of the hidden nodes is 1 / (1 + e^(-rBetaHidden * sum)), or
+ * max(sum, 0)^2 if rBetaHidden is this. That is faster to calculate. gnubg
+ * versions that don't know it refuse to load such a net. */
+#define NN_SQUARED_RELU (-1.0f)
+
 typedef struct {
     unsigned int cInput;
     unsigned int cHidden;

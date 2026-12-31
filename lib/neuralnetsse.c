@@ -279,6 +279,20 @@ sigmoid_ps(float_vector xin)
 #endif
 }
 
+/* The activity of hidden nodes, from their sums. See NN_SQUARED_RELU. */
+
+static inline float_vector
+hidden_ps(const neuralnet * pnn, const float_vector sum)
+{
+    if (pnn->rBetaHidden == NN_SQUARED_RELU) {
+        const float_vector x = VEC_IF_GE(sum, VEC_SET1(0.0f), sum);
+
+        return VEC_MUL(x, x);
+    }
+
+    return sigmoid_ps(VEC_MUL(sum, VEC_SET1(-pnn->rBetaHidden)));
+}
+
 #endif                          // USE_SSE2 or USE_AVX
 
 static inline unsigned int
@@ -381,7 +395,6 @@ HiddenNodes(const neuralnet * restrict pnn, const unsigned int aiInput[], const 
             const unsigned int iHidden, const unsigned int n)
 {
     const float *const prWeight = pnn->arHiddenWeight + iHidden;
-    const float_vector scalevec = VEC_SET1(-pnn->rBetaHidden);
     float_vector sum[8];
     unsigned int i, j;
 
@@ -401,7 +414,7 @@ HiddenNodes(const neuralnet * restrict pnn, const unsigned int aiInput[], const 
             VEC_STOREU(arSave + iHidden + j * VEC_SIZE, sum[j]);
 
     for (j = 0; j < n; j++)
-        VEC_STORE(ar + iHidden + j * VEC_SIZE, sigmoid_ps(VEC_MUL(sum[j], scalevec)));
+        VEC_STORE(ar + iHidden + j * VEC_SIZE, hidden_ps(pnn, sum[j]));
 }
 
 /* Add the elements of a vector */
@@ -523,6 +536,20 @@ sigmoid_ps512(const __m512 x)
     return _mm512_mask_sub_ps(r, _mm512_movepi32_mask(_mm512_castps_si512(x)), _mm512_set1_ps(1.0f), r);
 }
 
+/* The same as hidden_ps(), with vectors of 16 */
+
+static inline __m512
+hidden_ps512(const neuralnet * pnn, const __m512 sum)
+{
+    if (pnn->rBetaHidden == NN_SQUARED_RELU) {
+        const __m512 x = _mm512_max_ps(sum, _mm512_setzero_ps());
+
+        return _mm512_mul_ps(x, x);
+    }
+
+    return sigmoid_ps512(_mm512_mul_ps(sum, _mm512_set1_ps(-pnn->rBetaHidden)));
+}
+
 /* Calculate the output nodes from cHidden / 16 vectors of hidden ones */
 
 static inline void
@@ -567,7 +594,6 @@ static void
 EvaluateFrom128(const neuralnet * restrict pnn, const float arFrom[], const unsigned int aiInput[],
                 const float arDiff[], const unsigned int cActive, float arSave[], float arOutput[])
 {
-    const __m512 scalevec = _mm512_set1_ps(-pnn->rBetaHidden);
     __m512 sum[8];
     unsigned int i, j;
 
@@ -587,7 +613,7 @@ EvaluateFrom128(const neuralnet * restrict pnn, const float arFrom[], const unsi
             _mm512_storeu_ps(arSave + j * 16, sum[j]);
 
     for (j = 0; j < 8; j++)
-        sum[j] = sigmoid_ps512(_mm512_mul_ps(sum[j], scalevec));
+        sum[j] = hidden_ps512(pnn, sum[j]);
 
     OutputNodes512(pnn, sum, 128, arOutput);
 }
@@ -676,7 +702,6 @@ PointHiddenNodes(const neuralnet * restrict pnn, const float arPointSums[], cons
                  const unsigned int aiOld[], const unsigned int aiNew[], const unsigned int c, float ar[],
                  const unsigned int iHidden, const unsigned int n)
 {
-    const float_vector scalevec = VEC_SET1(-pnn->rBetaHidden);
     float_vector sum[4];
     unsigned int i, j;
 
@@ -692,7 +717,7 @@ PointHiddenNodes(const neuralnet * restrict pnn, const float arPointSums[], cons
     }
 
     for (j = 0; j < n; j++)
-        VEC_STORE(ar + iHidden + j * VEC_SIZE, sigmoid_ps(VEC_MUL(sum[j], scalevec)));
+        VEC_STORE(ar + iHidden + j * VEC_SIZE, hidden_ps(pnn, sum[j]));
 }
 
 /* Evaluate such a net from the sums for another position. The positions are
@@ -847,11 +872,10 @@ extern void
 NeuralNetEvaluateSums512(const neuralnet * restrict pnn, __m512 aSum[16], const unsigned int c,
                          __m512 aOutput[NUM_NN_OUTPUTS])
 {
-    const __m512 scalevec = _mm512_set1_ps(-pnn->rBetaHidden);
     unsigned int i, j;
 
     for (i = 0; i < c; i++)
-        aSum[i] = sigmoid_ps512(_mm512_mul_ps(aSum[i], scalevec));
+        aSum[i] = hidden_ps512(pnn, aSum[i]);
     for (; i < 16; i++)
         aSum[i] = _mm512_setzero_ps();
 
@@ -963,7 +987,6 @@ BoardHiddenNodes(const neuralnet * restrict pnn, const unsigned int anBoard[2][2
         0.0f, 0.0f, 0.0f, 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f, 3.5f, 4.0f, 4.5f, 5.0f, 5.5f, 6.0f
     };
     const unsigned int cHidden = pnn->cHidden;
-    const float_vector scalevec = VEC_SET1(-pnn->rBetaHidden);
     float_vector sum[4];
     unsigned int side, i, j;
 
@@ -998,7 +1021,7 @@ BoardHiddenNodes(const neuralnet * restrict pnn, const unsigned int anBoard[2][2
     }
 
     for (j = 0; j < n; j++)
-        VEC_STORE(ar + iHidden + j * VEC_SIZE, sigmoid_ps(VEC_MUL(sum[j], scalevec)));
+        VEC_STORE(ar + iHidden + j * VEC_SIZE, hidden_ps(pnn, sum[j]));
 }
 
 /* The same as baseInputs() and NeuralNetEvaluateSSE() for the pruning nets,
