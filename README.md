@@ -30,7 +30,7 @@ Compared with gnubg's development version of 17 December 2026 (1.08.003):
 | `faster-eval-inexact` | More speed, for equities that differ by about 0.000003 on average |
 | `avx512` | The same with AVX-512 instructions, `--enable-simd=avx512`; `build-znver4.sh` makes the fastest build for AMD Zen 4 processors |
 | `retrained-weights` | gnubg's code with retrained nets (`gnubg.weights`) |
-| `mecha` | `avx512` and `retrained-weights` together. This is what `mecha-gnubg-4P` plays with on [backgammonengines.com](https://backgammonengines.com) |
+| `mecha` | `avx512` with newer, stronger nets than those of `retrained-weights`. This is what `mecha-gnubg-4P` plays with on [backgammonengines.com](https://backgammonengines.com), since 31 December 2026 |
 
 **Speed.** Microseconds to evaluate one position, one thread of an AMD EPYC
 9554P. Plies are counted gnubg's way, from 0:
@@ -42,7 +42,7 @@ Compared with gnubg's development version of 17 December 2026 (1.08.003):
 | 2-ply | 5,912 | 2,518 | 1,297 |
 | 3-ply | 163,512 | 60,597 | 32,734 |
 
-**Strength.** The retrained nets against gnubg's, both at the same depth,
+**Strength.** The nets of `retrained-weights` against gnubg's, both at the same depth,
 cubeful money games, luck subtracted, with one standard error:
 
 | | Points per game | Games |
@@ -50,6 +50,13 @@ cubeful money games, luck subtracted, with one standard error:
 | 0-ply | +0.023 ± 0.002 | 12,000 |
 | 1-ply | +0.019 ± 0.002 | 8,000 |
 | 2-ply | +0.012 ± 0.003 | 4,000 |
+
+The nets of `mecha` against those of `retrained-weights`, measured the same way:
+
+| | Points per game | Games |
+|---|---|---|
+| 1-ply | +0.0058 ± 0.0009 | 40,000 |
+| 2-ply | +0.0022 ± 0.0007 | 40,000 |
 
 **Not tested:** the strength at 3-ply and in match play, and the graphical
 interface.
